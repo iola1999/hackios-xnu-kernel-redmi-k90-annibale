@@ -311,6 +311,9 @@ def main():
             (directory / name).parent.mkdir(exist_ok=True)
             (directory / name).write_text("")
         (directory / "sys/sysctl.h").write_text("")
+        # Compile the power decisions without the independent socket sysctl (test-annibale-usbmux-guard.py).
+        rest = (DRIVERS / "annibale_rest.c").read_text()
+        (directory / "annibale_rest.c").write_text(rest.replace('#include "annibale_usbmux_guard.inc"', ''))
         for name, text in (("decision", DECISION), ("pin", PIN), ("votes", VOTES)):
             source, binary = directory / (name + ".c"), directory / name
             source.write_text(text)

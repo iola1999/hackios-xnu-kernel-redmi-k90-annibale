@@ -124,6 +124,7 @@ linuxkpi_ieee80211_iffree(struct ieee80211_hw *hw)
 {
 	struct lx_radio *radio = lx_radio_of(hw);
 
+	lx_wiphy_work_shutdown(hw->wiphy);
 	if (radio->work != NULL) {
 		destroy_workqueue(radio->work);
 		radio->work = NULL;

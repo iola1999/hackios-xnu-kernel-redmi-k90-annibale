@@ -23,14 +23,22 @@ struct mhi_pcie_card {
 
 int mhi_pcie_say(const char *format, ...) __printflike(1, 2);
 void mhi_pcie_pause(const char *what);
-bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows);
+bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows, bool restart);
 bool mhi_pcie_firmware(const struct mhi_pcie_card *card);
 bool mhi_pcie_ipcr(void);
 void *mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa);
 void mhi_pcie_wlfw(void);
 void mhi_pcie_wake(void);
 /* the card's sleep (mhi_pcie_sleep.inc): its registers past 0xfe0 are reached between mhi_pcie_awake() and _rest() */
-void mhi_pcie_awake(void);
+bool mhi_pcie_awake(void);
+bool mhi_pcie_link_active(void);
+bool mhi_pcie_endpoint_ready(void);
+void mhi_pcie_stop_dma(void);
+void mhi_pcie_assert_perst(vm_offset_t base);
+bool mhi_pcie_retrain(void);
+int annibale_lx_recover(void);
+bool mhi_pcie_restart(void);
+bool mhi_pcie_radio_ready(void);
 void mhi_pcie_rest(void);
 void mhi_pcie_may_sleep(bool yes);                              /* the driver is up / goes down */
 void mhi_pcie_sleep_end(void);                                  /* the run ends */

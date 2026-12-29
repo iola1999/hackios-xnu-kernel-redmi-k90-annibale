@@ -22,6 +22,7 @@
 #define ELEMENTS_MOST	ANNIBALE_STA_ELEMENTS_MOST
 
 int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency);
+void lx_wiphy_work_shutdown(struct wiphy *wiphy);
 
 unsigned lx_ath12k_tx_rate_mbps(struct ieee80211_hw *hw, unsigned int frequency, const uint8_t *address);
 

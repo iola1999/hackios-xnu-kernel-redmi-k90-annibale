@@ -218,6 +218,10 @@ static void test_resume_tx_defer_and_flush(void)
     puts("QRTR RESUME_TX defer and priority flush: PASS");
 }
 
+static int wifi_send(const void *data, uint32_t len) {
+    (void)data; (void)len; return 0;
+}
+
 int main(void) {
     /* Case 1: publish dual TFTP (0x1000 inst 0+2) BEFORE attaching node 5 -> HELLO from node 5 announces both. */
     struct annibale_qrtr_port *tftp = annibale_qrtr.open(dummy_rx, NULL, NULL);
@@ -288,6 +292,22 @@ int main(void) {
     qrtr_control(&h, &c);
     uint64_t reused = annibale_qrtr_mpss_server_find(0x2bu, &node, &port);
     assert(reused && reused != original && node == 0 && port == 4);
+
+    /* MPSS and ADSP may send first after a WLAN reset. Only the default peer goes away. */
+    annibale_qrtr_attach_node(0, fake_node0_send);
+    annibale_qrtr_attach(wifi_send);
+    annibale_qrtr_input(hello_pkt, sizeof(hello_pkt));
+    assert(qrtr_peer == QRTR_NODE_NONE);
+    hh.from_node = 7;
+    memcpy(hello_pkt, &hh, sizeof(hh));
+    annibale_qrtr_input(hello_pkt, sizeof(hello_pkt));
+    assert(qrtr_peer == 7);
+    qrtr_defer_resume(1, 7, 1, 1, 1, EAGAIN);
+    annibale_qrtr_attach(NULL);
+    assert(qrtr_find_send(0) == fake_node0_send && qrtr_find_send(5) == fake_node5_send);
+    assert(!qrtr_find_send(7) && !qrtr_pending_resumes[0].active);
+    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == reused);
+    annibale_qrtr_attach_node(0, NULL);
 
     test_mpss_discovery();
     test_mpss_service_replacement();

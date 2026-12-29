@@ -92,9 +92,10 @@ static struct {
 
 static int (*qrtr_find_send(uint32_t to_node))(const void *data, uint32_t length)
 {
-	int (*fn)(const void *data, uint32_t length) = link_send;
+	int (*fn)(const void *data, uint32_t length);
 
 	lck_mtx_lock(&qrtr_lock);
+	fn = link_send;
 	for (unsigned i = 0; i < QRTR_MAX_LINKS; i++) {
 		if (qrtr_links[i].active && qrtr_links[i].node == to_node && qrtr_links[i].send != NULL) {
 			fn = qrtr_links[i].send;
@@ -507,10 +508,19 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		printf("qrtr: a datagram of %u bytes in a message of %u: dropped\n", header.size, length);
 		return;
 	}
+	lck_mtx_lock(&qrtr_lock);
 	qrtr_in++;
-	if (qrtr_peer == QRTR_NODE_NONE) {
-		qrtr_peer = header.from_node;
+	if (qrtr_peer == QRTR_NODE_NONE && link_send != NULL) {
+		/* A GLINK packet may arrive before the Wi-Fi HELLO, including during recovery. */
+		bool routed = false;
+		for (unsigned i = 0; i < QRTR_MAX_LINKS; i++) {
+			routed |= qrtr_links[i].active && qrtr_links[i].node == header.from_node;
+		}
+		if (!routed) {
+			qrtr_peer = header.from_node;
+		}
 	}
+	lck_mtx_unlock(&qrtr_lock);
 	if (header.type == QRTR_RESUME_TX) {
 		return;                                 /* (we never ask for one: the link holds us back already) */
 	}
@@ -767,6 +777,21 @@ annibale_qrtr_publish(struct annibale_qrtr_port *port, uint32_t service, uint32_
 
 const struct annibale_qrtr_ops annibale_qrtr = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
 
+static void
+qrtr_forget_locked(uint32_t node)
+{
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].node == node) {
+			qrtr_servers[i].there = false;
+		}
+	}
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+		if (qrtr_pending_resumes[i].to_node == node) {
+			qrtr_pending_resumes[i].active = false;
+		}
+	}
+}
+
 void
 annibale_qrtr_attach(int (*send)(const void *data, uint32_t length))
 {
@@ -781,11 +806,7 @@ annibale_qrtr_attach(int (*send)(const void *data, uint32_t length))
 			}
 		}
 		if (!owned_by_link) {
-			for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
-				if (qrtr_servers[i].node == qrtr_peer) {
-					qrtr_servers[i].there = false;
-				}
-			}
+			qrtr_forget_locked(qrtr_peer);
 		}
 	}
 	qrtr_peer = QRTR_NODE_NONE;
@@ -821,20 +842,8 @@ annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint
 			qrtr_links[slot].hello_answered = false;
 		}
 	}
-	if (link_send == NULL && send != NULL) {
-		link_send = send;
-	}
 	if (send == NULL) {
-		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
-			if (qrtr_servers[i].node == peer_node) {
-				qrtr_servers[i].there = false;
-			}
-		}
-		for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
-			if (qrtr_pending_resumes[i].active && qrtr_pending_resumes[i].to_node == peer_node) {
-				qrtr_pending_resumes[i].active = false;
-			}
-		}
+		qrtr_forget_locked(peer_node);
 	}
 	lck_mtx_unlock(&qrtr_lock);
 	if (send != NULL && !already_answered) {

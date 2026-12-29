@@ -48,6 +48,7 @@
 #include "mhi_pcie_private.h"
 #include "../annibale/annibale_apps_smmu_private.h"
 
+extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -216,6 +217,8 @@ extern void mhi_pcie_msi_init(uint64_t msi_phys);
 uint64_t mhi_pcie_get_sink_pa(void);
 
 static uint64_t mhi_pcie_sink_pa;
+static uint64_t firmware_dma_start;
+static bool firmware_restart;
 
 uint64_t
 mhi_pcie_get_sink_pa(void)
@@ -374,9 +377,10 @@ card_power_up(void)
 	printf("pcie: step 7: card global reset pulsed (%#x); MHI status %#x\n", v, rd(bar + 0x48));
 	wr(bar + 0x38, 2);                              /* MHI reset: clears the SYS_ERR the global reset leaves */
 	ms(10);
-	printf("pcie: step 7: after the MHI reset: status %#x, execution environment %u\n", rd(bar + 0x48),
-	    rd(bar + rd(bar + 0x28) + 0x28));
-	annibale_bt_start(true);
+	printf("pcie: step 7: after the MHI reset: status %#x\n", rd(bar + 0x48));
+	if (!firmware_restart) {
+		annibale_bt_start(true);
+	}
 }
 
 /* ASPM off while it loads; MSI on, its writes landing in SINK (UniXNU endpointLinkSetup) or where the driver asked */
@@ -425,12 +429,20 @@ static const uint32_t ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT };
 static uint8_t *ctx_va;
 static uint64_t ctx_pa, ev_pa[EVENT_RINGS], cmd_pa;
 
-static void
-contexts(uint64_t pa)
+#include "mhi_pcie_db.inc"
+static uint64_t acked[EVENT_RINGS];
+
+static bool
+contexts(uint64_t pa, uint32_t bhi)
 {
 	uint32_t ev_off = CHANNELS * CTX, cmd_off = ev_off + EVENT_RINGS * CTX, cur = (cmd_off + CTX + 4095) & ~4095u;
 	uint64_t ev_base[EVENT_RINGS], cmd_base, v64;
-	uint32_t erdb, v32;
+	uint32_t v32;
+
+	if (!mhi_pcie_link_active() || !mhi_doorbells_init(bhi)) {
+		return false;
+	}
+	bzero(acked, sizeof(acked));
 
 #define W32(at, v) do { v32 = (v); memcpy(ctx_va + (at), &v32, 4); } while (0)
 #define W64(at, v) do { v64 = (v); memcpy(ctx_va + (at), &v64, 8); } while (0)
@@ -470,19 +482,16 @@ contexts(uint64_t pa)
 	wr(bar + 0xa0, UINT32_MAX);
 	wr(bar + 0xa4, 0);
 	wr(bar + 0x10, (rd(bar + 0x10) & ~0xffff0000u) | EVENT_RINGS << 16);
-	erdb = rd(bar + 0x20);
-	for (uint32_t i = 0; erdb + 8 * EVENT_RINGS <= BAR_MAP && i < EVENT_RINGS; i++) {
-		wr(bar + erdb + 8 * i, (uint32_t)(ev_base[i] + ev_len[i] - ELEMENT));
-		wr(bar + erdb + 8 * i + 4, (uint32_t)((ev_base[i] + ev_len[i] - ELEMENT) >> 32));
+	for (uint32_t i = 0; i < EVENT_RINGS; i++) {
+		doorbell(db.offset[DB_ER0 + i], ev_base[i] + ev_len[i] - ELEMENT);
 	}
+	return true;
 }
 
 /* the host's half of the event rings: what the device posted is taken, the ring given back (UniXNU eventAck) */
 static unsigned
 events_ack(void)
 {
-	static uint64_t acked[EVENT_RINGS];
-	uint32_t erdb = rd(bar + 0x20);
 	unsigned moved = 0;
 
 	for (unsigned r = 0; r < EVENT_RINGS; r++) {
@@ -492,15 +501,13 @@ events_ack(void)
 		memcpy(&base, c + 12, 8);
 		memcpy(&len, c + 20, 8);
 		memcpy(&rp, c + 28, 8);
-		if (rp == acked[r] || rp < base || rp >= base + len) {
+		if (rp == acked[r] || rp < base || rp >= base + len || (rp - base) % ELEMENT || !mhi_pcie_link_active()) {
 			continue;
 		}
 		acked[r] = rp;
 		wp = rp == base ? base + len - ELEMENT : rp - ELEMENT;
 		memcpy(c + 36, &wp, 8);
-		__builtin_arm_dsb(0xf);
-		wr(bar + erdb + 8 * r, (uint32_t)wp);
-		wr(bar + erdb + 8 * r + 4, (uint32_t)(wp >> 32));
+		doorbell(db.offset[DB_ER0 + r], wp);
 		moved++;
 	}
 	return moved;
@@ -682,6 +689,8 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	MhiBoot boot;
 	MhiIo io = { mhi_read, mhi_write, NULL, BAR_MAP };
 
+	/* The MSI sink and ath12k pool precede the per-boot MHI allocations. */
+	firmware_dma_start = dma.used;
 	conf = card->conf;
 	root_port = card->dm_core;
 	bar = bar != 0 ? bar : card->bar0 != 0 ? ml_io_map(card->bar0, BAR_MAP) : 0;
@@ -720,11 +729,13 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	mhi_pcie_pause("step 7: the card's power-up");
 	card_power_up();
 	card_link_setup(sink_pa);
-	if (mhi_boot_open(&boot, &io) != 0) {
+	if (mhi_boot_open(&boot, &io) != 0 || boot.bhi > BAR_MAP - 0x40 || boot.bhie > BAR_MAP - 0x80) {
 		printf("pcie: step 7: MHI registers out of shape (BHI %#x, BHIe %#x)\n", rd(bar + 0x28), rd(bar + 0x2c));
 		return false;
 	}
-	contexts(ctx_pa);
+	if (!contexts(ctx_pa, boot.bhi)) {
+		return false;
+	}
 	mhi_pcie_pause("step 7: the boot loader through BHI");
 	phase = mhi_boot_begin(&boot, 0, seg_pa[0], MIN(SEGMENT, size), table_pa,
 	    entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
@@ -734,7 +745,9 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	start = since = uptime_ms();
 	while (phase != MhiDone && phase != MhiFailed && uptime_ms() - start < RUN_LIMIT_MS) {
 		if (phase == MhiNeedContexts) {
-			contexts(ctx_pa);               /* the boot loader clears the MHI registers when it starts */
+			if (!contexts(ctx_pa, boot.bhi)) {
+				return false;
+			}
 			phase = mhi_boot_contexts_done(&boot);
 		} else {
 			phase = mhi_boot_step(&boot);
@@ -772,11 +785,6 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
  * to the router: the card's HELLO is answered there, and its name service tells of the Wi-Fi firmware's service
  * (WLFW, 69). Ring elements and events after Linux drivers/bus/mhi/common.h and internal.h.
  */
-#define MHI_CRDB                0x70
-#define MHI_CHDB(n)             (rd(bar + 0x18) + 8 * (n))
-#define MHI_ERDB(n)             (rd(bar + 0x20) + 8 * (n))
-#define IPCR_UL                 20u
-#define IPCR_DL                 21u
 #define IPCR_ELEMENTS           16u
 #define IPCR_BUFFER             0x8000u
 #define PKT_TRANSFER            0x02u
@@ -801,6 +809,7 @@ static uint8_t *dl_buffer[IPCR_ELEMENTS], *ul_buffer[IPCR_ELEMENTS];
 static uint64_t dl_buffer_pa[IPCR_ELEMENTS], ul_buffer_pa[IPCR_ELEMENTS];
 static uint8_t dl_at[IPCR_ELEMENTS];            /* which buffer each element of channel 21's ring holds */
 static unsigned commands_done, ul_pending;
+static bool ipcr_online;                         /* protected by ul_lock */
 
 static void
 put64(uint8_t *at, uint64_t v)
@@ -815,14 +824,6 @@ get64(const uint8_t *at)
 
 	memcpy(&v, at, 8);
 	return v;
-}
-
-static void
-doorbell(uint32_t reg, uint64_t value)
-{
-	__builtin_arm_dsb(0xf);
-	wr(bar + reg + 4, (uint32_t)(value >> 32));
-	wr(bar + reg, (uint32_t)value);
 }
 
 #include "mhi_pcie_sleep.inc"
@@ -860,6 +861,10 @@ ipcr_send(const void *data, uint32_t length)
 		return EMSGSIZE;
 	}
 	lck_mtx_lock(&ul_lock);
+	if (!ipcr_online || !mhi_pcie_radio_ready()) {
+		lck_mtx_unlock(&ul_lock);
+		return ENOTCONN;
+	}
 	if (ul_pending >= IPCR_ELEMENTS - 1) {
 		lck_mtx_unlock(&ul_lock);
 		return ENOBUFS;
@@ -869,7 +874,7 @@ ipcr_send(const void *data, uint32_t length)
 	ring_put(&ul, ctx_va + IPCR_UL * CTX + 36, ul_buffer_pa[slot], length, PKT_TRANSFER << 16 | TRE_IEOT);
 	ul_pending++;
 	card_vote();                            /* (until it is reported sent: event()) */
-	doorbell(MHI_CHDB(IPCR_UL), ul.wp);
+	card_notify(DB_UL, ul.wp);
 	lck_mtx_unlock(&ul_lock);
 	thread_wakeup((event_t)&dl);
 	return 0;
@@ -894,7 +899,7 @@ event(unsigned r, const uint8_t *el)
 
 		annibale_qrtr_input(dl_buffer[i], MIN(d0 & 0xffff, IPCR_BUFFER));
 		dl_queue(i);
-		doorbell(MHI_CHDB(IPCR_DL), dl.wp);
+		card_notify(DB_DL, dl.wp);
 	} else if (type == EV_TRANSFER && (d1 >> 24) == IPCR_UL) {
 		lck_mtx_lock(&ul_lock);
 		if (ul_pending != 0) {
@@ -909,9 +914,14 @@ event(unsigned r, const uint8_t *el)
 		    code, pointer, d0, d1);
 	}
 	if (type == EV_STATE_CHANGE && code == MHI_SYS_ERR) {
-		uint32_t bhi = rd(bar + 0x28);
+		uint32_t bhi = db.bhi;
 
-		card_vote();                    /* (for good) */
+		lck_spin_lock(&sleep_lock);
+		card_sleep.failed = card_sleep.sys_err = true;
+		lck_spin_unlock(&sleep_lock);
+		if (!mhi_pcie_endpoint_ready()) {
+			return;
+		}
 		/* the firmware's own account of its fault, as step 5 reads the BHI block (Linux drivers/bus/mhi: BHI_ERRCODE..) */
 		printf("pcie: step 8: SYS_ERR: MHI status %#x, execution environment %u; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x "
 		    "ERRDBG3 %#x\n", rd(bar + 0x48), rd(bar + bhi + 0x28), rd(bar + bhi + 0x30), rd(bar + bhi + 0x34),
@@ -929,7 +939,7 @@ events(unsigned r)
 	uint8_t *ring = ctx_va + (ev_pa[r] - ctx_pa);
 	unsigned moved = 0;
 
-	if (device < ev_pa[r] || device >= end) {
+	if (device < ev_pa[r] || device >= end || (device - ev_pa[r]) % ELEMENT != 0) {
 		return 0;
 	}
 	while (ev_local[r] != device && moved < ev_len[r] / ELEMENT) {
@@ -944,7 +954,7 @@ events(unsigned r)
 		uint64_t wp = ev_local[r] == ev_pa[r] ? end - ELEMENT : ev_local[r] - ELEMENT;
 
 		put64(c + 36, wp);
-		doorbell(MHI_ERDB(r), wp);
+		card_notify(DB_ER0 + r, wp);
 	}
 	return moved;
 }
@@ -970,6 +980,9 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 	put64(c + 28, r->pa);
 	put64(c + 36, r->pa);
 	ring_put(&cmd, ctx_va + CHANNELS * CTX + EVENT_RINGS * CTX + 36, 0, 0, number << 24 | PKT_START_CHAN << 16);
+	if (!mhi_pcie_link_active() || (rd(bar + MHI_STATUS) & 0xff04u) != (MHI_M0 << 8)) {
+		return false;
+	}
 	doorbell(MHI_CRDB, cmd.wp);
 	for (start = uptime_ms(); commands_done == before && uptime_ms() - start < 2000;) {
 		events(0);
@@ -990,19 +1003,37 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 /* IPCR_LIVELY already polls at 10 ms for 2 s after traffic to catch M0->M1->M2; coalesce quiet dark standby to 1000 ms. */
 #define IPCR_OFF_MS             1000    /* ... with the panel off */
 
+#include "mhi_pcie_recovery.inc"
+
 static void
 ipcr_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned quiet = 0;
 
 	for (;;) {
-		unsigned moved = events(0) + events(1);
+		bool waiting;
+		if (!card_poll(&waiting)) {
+			if (ipcr_recover()) {
+				continue;
+			}
+			thread_terminate(current_thread());
+			return;
+		}
+		unsigned moved = events(0);
+		moved += events(1);
 		uint32_t to_ms;
 
 		annibale_qrtr_fresh();
 		quiet = moved != 0 ? 0 : quiet + 1;
-		to_ms = moved != 0 ? 2 : quiet < IPCR_LIVELY ? 10 : IPCR_QUIET_MS;
+		to_ms = waiting || moved != 0 ? 2 : quiet < IPCR_LIVELY ? 10 : IPCR_QUIET_MS;
 		assert_wait_deadline((event_t)&dl, THREAD_UNINT, annibale_rest_deadline(to_ms, to_ms < IPCR_QUIET_MS ? to_ms : IPCR_OFF_MS));
+		/* A sender can finish between the poll and assert_wait_deadline. */
+		lck_spin_lock(&sleep_lock);
+		bool retry = card_sleep.failed || (!waiting && card_sleep.waiting_since != 0);
+		lck_spin_unlock(&sleep_lock);
+		if (retry) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		}
 		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
 			quiet = 0;
 		}
@@ -1014,6 +1045,11 @@ mhi_pcie_ipcr(void)
 {
 	thread_t thread;
 
+	if (!mhi_pcie_endpoint_ready() || (rd(bar + MHI_STATUS) & 0xff04u) != (MHI_M0 << 8)) {
+		return false;
+	}
+	commands_done = ul_pending = 0;
+	mhi_pcie_wake();
 	cmd.va = ctx_va + (cmd_pa - ctx_pa);
 	cmd.pa = cmd_pa;
 	cmd.elements = CMD_ELEMENTS;
@@ -1021,13 +1057,16 @@ mhi_pcie_ipcr(void)
 	for (unsigned r = 0; r < EVENT_RINGS; r++) {
 		uint64_t device = get64(ctx_va + CHANNELS * CTX + r * CTX + 28);
 
+		if (device < ev_pa[r] || device >= ev_pa[r] + ev_len[r] || (device - ev_pa[r]) % ELEMENT) {
+			return false;
+		}
 		ev_local[r] = device;
 		put64(ctx_va + CHANNELS * CTX + r * CTX + 36, device == ev_pa[r] ? ev_pa[r] + ev_len[r] - ELEMENT :
 		    device - ELEMENT);
-		doorbell(MHI_ERDB(r), get64(ctx_va + CHANNELS * CTX + r * CTX + 36));
+		doorbell(db.offset[DB_ER0 + r], get64(ctx_va + CHANNELS * CTX + r * CTX + 36));
 	}
 	printf("pcie: step 8: MHI state %u, execution environment %u; event rings at %#llx %#llx, command ring %#llx\n",
-	    (rd(bar + 0x48) >> 8) & 0xff, rd(bar + rd(bar + 0x28) + 0x28), ev_local[0], ev_local[1], cmd.wp);
+	    (rd(bar + 0x48) >> 8) & 0xff, rd(bar + db.bhi + 0x28), ev_local[0], ev_local[1], cmd.wp);
 	for (unsigned i = 0; i < IPCR_ELEMENTS; i++) {
 		dl_buffer[i] = dma_alloc(IPCR_BUFFER, &dl_buffer_pa[i]);
 		ul_buffer[i] = dma_alloc(IPCR_BUFFER, &ul_buffer_pa[i]);
@@ -1040,13 +1079,23 @@ mhi_pcie_ipcr(void)
 		printf("pcie: step 8: the IPCR channels did not start\n");
 		return false;
 	}
-	annibale_qrtr_attach(ipcr_send);
-	annibale_qmi_set_transport(&annibale_qrtr);
 	for (uint8_t i = 0; i < IPCR_ELEMENTS - 1; i++) {
 		dl_queue(i);
 	}
-	doorbell(MHI_CHDB(IPCR_DL), dl.wp);
+	card_notify(DB_DL, dl.wp);
+	if (!mhi_pcie_radio_ready()) {
+		return false;
+	}
+	lck_mtx_lock(&ul_lock);
+	ipcr_online = true;
+	lck_mtx_unlock(&ul_lock);
+	annibale_qrtr_attach(ipcr_send);
+	annibale_qmi_set_transport(&annibale_qrtr);
 	if (kernel_thread_start(ipcr_thread, NULL, &thread) != KERN_SUCCESS) {
+		annibale_qrtr_attach(NULL);
+		lck_mtx_lock(&ul_lock);
+		ipcr_online = false;
+		lck_mtx_unlock(&ul_lock);
 		return false;
 	}
 	thread_set_thread_name(thread, "wifi-ipcr");

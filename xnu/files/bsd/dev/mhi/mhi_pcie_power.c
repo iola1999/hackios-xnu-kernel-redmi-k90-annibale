@@ -48,7 +48,8 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
-static const struct mhi_pcie_windows *w;
+static struct mhi_pcie_windows ports;
+static const struct mhi_pcie_windows *const w = &ports;
 static vm_offset_t rsc, cmd_db, tcsr;
 
 static void
@@ -697,16 +698,26 @@ root_port_setup(void)
 #define DBI_LINKCTRLSTATUS      0x80
 #define LINK_ACTIVE             (1u << 29)
 
+void
+mhi_pcie_assert_perst(vm_offset_t base)
+{
+	wr(base + 0x1000UL * PIN_PERST + 4, 0);
+	wr(base + 0x1000UL * PIN_PERST, CTL_OUT_LOW_2MA);
+	__builtin_arm_dsb(0xf);
+}
+
 bool
-mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
+mhi_pcie_power_up(const struct mhi_pcie_windows *windows, bool restart)
 {
 	uint32_t found[sizeof(supplies) / sizeof(supplies[0])], xo, ltssm = 0xff;
 	bool up = false;
 
-	w = windows;
-	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
-	tcsr = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
+	ports = *windows;
+	if (!rsc) {
+		rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
+		tcsr = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
+	}
 	if (rsc == 0 || cmd_db == 0 || tcsr == 0) {
 		printf("pcie: power: the RSC, command database or TCSR cannot be mapped\n");
 		return false;
@@ -733,8 +744,7 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 
 	annibale_busy(ANNIBALE_BUSY_PCIE, true);
 	mhi_pcie_pause("B: PERST and the card's enable driven low");
-	wr(PIN_IO(PIN_PERST), 0);
-	wr(PIN_CTL(PIN_PERST), CTL_OUT_LOW_2MA);
+	mhi_pcie_assert_perst(w->tlmm);
 	wr(PIN_IO(PIN_WLAN_EN), 0);
 	wr(PIN_CTL(PIN_WLAN_EN), CTL_OUT_LOW_8MA);
 
@@ -755,7 +765,7 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 	}
 
 	mhi_pcie_pause("H: the card's enable");
-	{
+	if (!restart) {
 		uint32_t bt_en = 0;
 
 		(void)PE_parse_boot_argn("pcie_bt_en", &bt_en, sizeof(bt_en));
@@ -788,7 +798,8 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 			printf("pcie: power: J: link training, state machine %#x after %u ms\n", state, i * 90);
 			ltssm = state;
 		}
-		up = (rd(w->dm_core + DBI_LINKCTRLSTATUS) & LINK_ACTIVE) != 0;
+		uint32_t link = rd(w->dm_core + DBI_LINKCTRLSTATUS);
+		up = link != UINT32_MAX && (link & LINK_ACTIVE) != 0;
 		if (!up) {
 			delay_for_interval(90, NSEC_PER_MSEC);
 		}

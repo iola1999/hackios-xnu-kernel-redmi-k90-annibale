@@ -62,7 +62,7 @@ annibale_wifi_say(const char *format, ...)
 	va_end(list);
 	/* printf lands in the loader's log through console_write; write the line
 	   directly only when printf cannot run */
-	if (leaving || !ml_get_interrupts_enabled() ||
+	if (os_atomic_load(&leaving, relaxed) || !ml_get_interrupts_enabled() ||
 	    disable_serial_output || disable_kprintf_output) {
 		loader_log_line(line);
 	} else {
@@ -82,7 +82,7 @@ annibale_wifi_tell(const char *format, ...)
 	va_end(list);
 	/* printf lands in the loader's log through console_write; write the line
 	   directly only when printf cannot run */
-	if (leaving || !ml_get_interrupts_enabled() ||
+	if (os_atomic_load(&leaving, relaxed) || !ml_get_interrupts_enabled() ||
 	    disable_serial_output || disable_kprintf_output) {
 		loader_log_line(line);
 	} else {
@@ -142,13 +142,15 @@ annibale_wifi_radio_address(uint8_t *address)
 void
 annibale_wifi_stop(void)
 {
+	/* Modem shutdown can send a final QRTR packet before the CPUs stop. */
+	os_atomic_store(&leaving, true, release);
 	annibale_apple80211_summary();
 }
 
 void
 annibale_wifi_quiesce(void)
 {
-	leaving = true;
+	os_atomic_store(&leaving, true, release);
 	mhi_pcie_sleep_end();
 	annibale_apple80211_summary();
 }
@@ -344,13 +346,25 @@ lx_os_rproc_boot(void)
 }
 
 void
+lx_os_radio_stop_dma(void)
+{
+	mhi_pcie_stop_dma();
+}
+
+int
+lx_os_radio_ready(void)
+{
+	return mhi_pcie_radio_ready();
+}
+
+int
 lx_os_radio_awake(int awake)
 {
 	if (awake) {
-		mhi_pcie_awake();
-	} else {
-		mhi_pcie_rest();
+		return mhi_pcie_awake() ? 0 : EIO;
 	}
+	mhi_pcie_rest();
+	return 0;
 }
 
 void
@@ -706,16 +720,51 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 	return ENXIO;
 }
 
+static LCK_MTX_DECLARE(lx_lifecycle, &lx_lock_group);
+static bool lx_running;
+
+static int
+lx_start_locked(void)
+{
+	int error = os_atomic_load(&leaving, acquire) ? ECANCELED : lx_start();
+	lx_running = error == 0;
+	return error;
+}
+
 int
 annibale_lx_start(void)
 {
-	return lx_start();
+	lck_mtx_lock(&lx_lifecycle);
+	int error = lx_start_locked();
+	lck_mtx_unlock(&lx_lifecycle);
+	return error;
+}
+
+int
+annibale_lx_recover(void)
+{
+	int error = EIO;
+	lck_mtx_lock(&lx_lifecycle);
+	if (lx_running && !os_atomic_load(&leaving, acquire)) {
+		lx_running = false;
+		annibale_busy(ANNIBALE_BUSY_PCIE, true);
+		/* station_leave wakes TX waiting for a free buffer before draining en0. */
+		lx_stop();
+		if (!os_atomic_load(&leaving, acquire) && mhi_pcie_restart()) {
+			error = lx_start_locked();
+		}
+	}
+	lck_mtx_unlock(&lx_lifecycle);
+	return error;
 }
 
 void
 annibale_lx_stop(void)
 {
+	lck_mtx_lock(&lx_lifecycle);
+	lx_running = false;
 	lx_stop();
+	lck_mtx_unlock(&lx_lifecycle);
 }
 
 int

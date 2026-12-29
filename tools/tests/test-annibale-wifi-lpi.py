@@ -14,6 +14,8 @@ rule = bus[bus.index("static void\nlpi_judge("):bus.index("static void\nbus_look
 names = "\n".join(re.findall(r"^#define (?:CE_VECTORS|DP_VECTORS|LPI_WATCH_NS|LPI_MISSES_MOST)\s+[^\n]+", bus, re.M))
 names += "\n" + re.search(r"^enum ring_wake \{[^}]+\};", bus, re.M)[0]
 names += "\n" + re.search(r"^struct lpi_view \{.*?^\};", bus, re.M | re.S)[0]
+config = bus[bus.index('unsigned lpi = lx_os_option("wifi_lpi")'):bus.index('if ((ret = ath12k_wifi7_hw_init(')]
+close = bus[bus.index('static void\nlpi_close('):bus.index('static int\nstart_driver(')]
 
 GLUE = r"""
 #include <assert.h>
@@ -138,6 +140,19 @@ uint64_t gic_v3_its_doorbell(void) { return 0x16050040; }
 """
 
 CASES = r"""
+enum { LPI_OFF, LPI_COUNT, LPI_DRIVE };
+static struct {
+    volatile bool looks, tx_lpi_trusted;
+    unsigned long long msi_address;
+    unsigned msi_data, lpi;
+    struct lpi_view view;
+} bus;
+static void lx_os_lock(void) { assert(!lx_lock); lx_lock = 1; }
+static void lx_os_unlock(void) { assert(lx_lock); lx_lock = 0; }
+static unsigned lx_os_option(const char *name) { return !strcmp(name, "wifi_lpi") ? 3 : 0; }
+#define lx_tell(...) ((void)0)
+static void open_drive(void) {
+""" + config + "\n}\n" + close + r"""
 static int sleeper;
 
 static int sleeps(unsigned long long ns, unsigned in_unlock, unsigned in_block, wait_result_t result)
@@ -262,6 +277,26 @@ int main(void)
     assert(ring_sleep_ns(false, true, &loops, 5) == 1000000ull && ring_sleep_ns(false, true, &loops, 5) == 1000000ull);
     assert(loops == 0 && ring_sleep_ns(false, true, &loops, 5) == 5000000ull);
     assert(ring_sleep_ns(false, true, &loops, 10) == 10000000ull);
+
+    /* A new mapping must neither trust old interrupts nor inherit a polling fallback. */
+    lx_os_irq_close();
+    open_drive();
+    assert(bus.lpi == LPI_DRIVE);
+    lpi_judge(&bus.view, 0x108, 1, RING_IRQ, true, true);
+    assert(bus.view.trusted);
+    lpi_close();
+    open_drive();
+    assert(!lx_os_irq_take());
+    lpi_judge(&bus.view, 0, 0, RING_OTHER, false, true);
+    assert(!bus.view.ce_irqs && !bus.view.dp_irqs && !bus.view.trusted);
+    assert(ring_sleep_ns(bus.view.trusted, false, &loops, 5) == 20000000ull);
+    bus.view = v;
+    assert(bus.view.failed);
+    lpi_close();
+    open_drive();
+    lpi_judge(&bus.view, 0x108, 1, RING_IRQ, true, true);
+    assert(bus.view.trusted && !bus.view.failed && !bus.view.missed);
+    lpi_close();
 
     /* Selective CE/DP dispatch under trusted wifi_lpi=3: pure DP LPI skips CE scans and empty/unfired DP groups. */
     assert(!ring_service_ce(true, RING_IRQ, 1u << 11));

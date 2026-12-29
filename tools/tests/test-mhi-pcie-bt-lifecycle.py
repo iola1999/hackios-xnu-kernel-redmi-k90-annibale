@@ -11,7 +11,10 @@ MHI_PRIV_H = (ROOT / "xnu/files/bsd/dev/mhi/mhi_pcie_private.h").read_text()
 assert "void annibale_bt_ios_ended(void);" in MHI_PRIV_H
 
 tail_start = MHI_PCIE_C.index("static bool bt_early_armed;")
-tail_code = MHI_PCIE_C[tail_start:]
+transport = MHI_PCIE_C[MHI_PCIE_C.index("bool\nmhi_pcie_link_active(void)"):MHI_PCIE_C.index("/* the driver's power-up:")]
+clocks = MHI_PCIE_C[MHI_PCIE_C.index("#define GDSC_PCIE0 "):MHI_PCIE_C.index("/* the state machine and the vendor")]
+readable = MHI_PCIE_C[MHI_PCIE_C.index("static const char *\ndomain_state("):MHI_PCIE_C.index("/*\n * One pin as Android")]
+tail_code = readable + transport + MHI_PCIE_C[tail_start:]
 
 HARNESS = r'''
 #include <assert.h>
@@ -46,7 +49,15 @@ static const struct card_pin card_pins[1] = { { "wlan_en", 16, 0 } };
 static vm_offset_t parf, phy, dm_core, conf, pcie_sm, gcc, tlmm;
 static uint32_t power, pause_s, ep_device, ep_bar0;
 static bool link_up, ep_alive;
-static struct mhi_pcie_card radio_card;
+#define LINK_ACTIVE (1u << 29)
+#define PCIE20_LINKCTRLSTATUS 0x80
+#define WCN_VENDOR 0x17cb
+static uint32_t ep_bar1, link_status, endpoint_id, config_reads, mapped;
+static bool restarting;
+static uint32_t ep_conf(unsigned off) { assert(!off); config_reads++; return endpoint_id; }
+static void assign_bar0(void) { ep_bar0 = 0x40400004; }
+static void map_bar0(uint32_t where) { assert(where == 0x40400000); mapped++; }
+static void mhi_pcie_assert_perst(vm_offset_t base) { assert(base == tlmm); }
 static int annibale_qrtr;
 
 /* Test control knobs */
@@ -60,13 +71,25 @@ static void mhi_pcie_pause(const char *what) { (void)what; }
 static void survey_windows(void) {
     parf = phy = dm_core = conf = pcie_sm = gcc = tlmm = mock_windows_ok ? 0x1000UL : 0UL;
 }
-static unsigned readable_calls;
-static bool pcie_regs_readable(bool log) {
-    (void)log;
-    return (++readable_calls == 1) ? mock_readable_initial : mock_readable_after_power;
+#define GCC_PHYS 0x100000UL
+''' + clocks + r'''
+static uint32_t gated, cbcr, votes, dbi_reads, readable_calls;
+static uint32_t rd(vm_offset_t at) {
+    if (at == dm_core + PCIE20_LINKCTRLSTATUS) { dbi_reads++; return link_status; }
+    uintptr_t off = at - gcc;
+    if (off == GDSC_PCIE0) {
+        bool on = ++readable_calls == 1 ? mock_readable_initial : mock_readable_after_power;
+        return on ? 0xfa22f801 : 0x0222f801;
+    }
+    if (off == GDSC_PCIE0_PHY) return 0xfa222801;
+    if (off == 0x52008) return votes;
+    for (unsigned i = 0; i < sizeof(pcie0_clocks)/sizeof(pcie0_clocks[0]); i++)
+        if (off == pcie0_clocks[i].offset) return off == gated ? cbcr : 0x08000000;
+    assert(false);
+    return 0;
 }
 static void show_pin(const char *w, unsigned p, unsigned a, unsigned b) { (void)w; (void)p; (void)a; (void)b; }
-static bool mhi_pcie_power_up(const struct mhi_pcie_windows *w) { (void)w; return mock_power_up_ok; }
+static bool mhi_pcie_power_up(const struct mhi_pcie_windows *w, bool restart) { (void)w; assert(restart == restarting); return mock_power_up_ok; }
 static void show_link(void) {}
 static void show_root_complex(void) {}
 static void show_iatu(void) {}
@@ -173,6 +196,36 @@ int main(void) {
     mhi_pcie_init();
     started_fn(started_arg, 0);
     assert(bt_early_calls == 0 && bt_start_calls == 0 && bt_ended_calls == 0);
+
+    /* A dead DBI also returns all ones, with the active bit set. Never probe config space then. */
+    reset(); restarting = true; radio_card.bar0 = 0x40400000;
+    mock_readable_initial = mock_readable_after_power = true;
+    link_status = UINT32_MAX; assert(!mhi_pcie_retrain() && !config_reads);
+    link_status = 0; assert(!mhi_pcie_retrain() && !config_reads);
+    link_status = LINK_ACTIVE; endpoint_id = UINT32_MAX;
+    assert(!mhi_pcie_retrain() && config_reads == 1 && !mapped);
+    endpoint_id = WCN7850_DEVICE << 16 | WCN_VENDOR;
+    assert(mhi_pcie_retrain() && mapped == 1 && !bt_start_calls);
+    mock_readable_after_power = false;
+    assert(!mhi_pcie_retrain() && mapped == 1);
+
+    /* The powered K90 gated only mstr_axi after enabling L1.2. */
+    reset(); mock_readable_initial = true; link_status = 0x30210008;
+    gated = 0x6b030; cbcr = 0x88000000; votes = 0x4b3c027f; dbi_reads = 0;
+    assert(!pcie_regs_readable(true, false));
+    assert(mhi_pcie_link_active() && dbi_reads == 1);
+    votes &= ~(1u << 1);
+    assert(!mhi_pcie_link_active());
+    votes = UINT32_MAX;
+    assert(!mhi_pcie_link_active());
+    votes = 0x4b3c027f; cbcr = UINT32_MAX;
+    assert(!mhi_pcie_link_active());
+    cbcr = 0x88000000;
+    for (unsigned i = 0; i < PCIE0_CLOCKS_NEEDED; i++) {
+        gated = pcie0_clocks[i].offset;
+        if (gated != 0x6b030) assert(!mhi_pcie_link_active());
+    }
+    assert(dbi_reads == 1);
 
     printf("mhi_pcie BT bring-up / early-exit / thread-start-failure lifecycle passed\n");
     return 0;

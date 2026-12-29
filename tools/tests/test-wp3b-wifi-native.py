@@ -7,10 +7,8 @@ Executes genuine compiled C host unit test (test-wp3b-wifi-native.c) verifying:
 2. EP MSI capability calculation (MME = MMC alignment) and pre/post-reset address alignment.
 3. DMA coherent chunk recycling pool allocation and recycling.
 4. Multithreaded bounded wakeup synchronization preventing lost wakeups.
-Also enforces the repository constraint that all source files remain under 1200 lines.
 """
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -22,30 +20,29 @@ TEST_C = TESTS_DIR / "test-wp3b-wifi-native.c"
 
 
 def test_line_counts():
-    """Verify that all modified and related source files remain strictly under 1200 lines."""
-    files_to_check = [
-        "hackios-xnu-kernel/wifi/lx/ath12k/lx_pci.c",
-        "hackios-xnu-kernel/wifi/lx/src/lx_80211.c",
-        "hackios-xnu-kernel/wifi/lx/src/lx_80211.h",
-        "hackios-xnu-kernel/wifi/lx/src/lx_base.c",
-        "hackios-xnu-kernel/wifi/lx/src/lx_join.c",
-        "hackios-xnu-kernel/xnu/files/bsd/dev/annibale/annibale_apple80211.c",
-        "hackios-xnu-kernel/xnu/files/bsd/dev/annibale/annibale_lx.c",
-        "hackios-xnu-kernel/xnu/files/bsd/dev/annibale/annibale_net.c",
-        "hackios-xnu-kernel/xnu/files/bsd/dev/annibale/annibale_sta.c",
-        "hackios-xnu-kernel/xnu/files/bsd/dev/mhi/mhi_pcie.c",
-        "hackios-xnu-kernel/xnu/files/bsd/dev/mhi/mhi_pcie_fw.c",
-        "hackios-xnu-kernel/xnu/files/bsd/sys/annibale_sta.h",
-        "hackios-xnu-kernel/tools/tests/test-wp3b-wifi-native.c",
-    ]
-    for rel_path in files_to_check:
-        full_path = ROOT.parent / rel_path if not (ROOT / rel_path).exists() else (ROOT / rel_path)
-        if not full_path.exists():
-            full_path = ROOT / rel_path.replace("hackios-xnu-kernel/", "")
-        assert full_path.exists(), f"File {full_path} not found"
-        lines = len(full_path.read_text().splitlines())
-        assert lines < 1200, f"File {rel_path} has {lines} lines (must be < 1200)"
-        print(f"Line count check {rel_path}: {lines} lines < 1200 OK")
+    for name in (
+        "tools/tests/test-wp3b-wifi-native.c",
+        "wifi/lx/ath12k/lx_mac80211.c",
+        "wifi/lx/ath12k/lx_pci.c",
+        "wifi/lx/src/lx_80211.c",
+        "wifi/lx/src/lx_80211.h",
+        "wifi/lx/src/lx_base.c",
+        "wifi/lx/src/lx_join.c",
+        "wifi/lx/src/lx_timer.inc",
+        "xnu/files/bsd/dev/annibale/annibale_apple80211.c",
+        "xnu/files/bsd/dev/annibale/annibale_lx.c",
+        "xnu/files/bsd/dev/annibale/annibale_net.c",
+        "xnu/files/bsd/dev/annibale/annibale_qrtr.c",
+        "xnu/files/bsd/dev/annibale/annibale_sta.c",
+        "xnu/files/bsd/dev/mhi/mhi_pcie.c",
+        "xnu/files/bsd/dev/mhi/mhi_pcie_db.inc",
+        "xnu/files/bsd/dev/mhi/mhi_pcie_fw.c",
+        "xnu/files/bsd/dev/mhi/mhi_pcie_recovery.inc",
+        "xnu/files/bsd/dev/mhi/mhi_pcie_sleep.inc",
+        "xnu/files/bsd/sys/annibale_sta.h",
+    ):
+        with (ROOT / name).open() as source:
+            assert sum(1 for _ in source) < 1200, name
 
 
 def run_real_c_host_test():
@@ -53,10 +50,14 @@ def run_real_c_host_test():
     assert TEST_C.exists(), f"Source file {TEST_C} not found"
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        source = (ROOT / "wifi/lx/src/lx_base.c").read_text()
+        start = source.index("#define COHERENT_CHUNKS")
+        end = source.index("\n}", source.index("\nkmem_free(", start)) + 2
+        (Path(tmpdir) / "lx_dma.inc").write_text(source[start:end] + "\n")
         bin_path = Path(tmpdir) / "test-wp3b-wifi-native"
         cmd_compile = [
             "xcrun", "clang",
-            "-Wall", "-Werror", "-O2",
+            "-Wall", "-Werror", "-O2", "-I", tmpdir, "-fsanitize=address,undefined",
             str(TEST_C),
             "-o", str(bin_path)
         ]

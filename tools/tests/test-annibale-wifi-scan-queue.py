@@ -80,7 +80,7 @@ static bool radio_joined;
 
 static void lck_mtx_lock(int *lock) { assert(*lock == 0); *lock = 1; }
 static void lck_mtx_unlock(int *lock) { assert(*lock == 1); *lock = 0; }
-static void thread_wakeup(event_t ev) { assert(ev == &sta_ops && sta_lock == 0); wakeups++; }
+static void thread_wakeup(event_t ev) { assert(ev == &sta_ops && (!sta_lock || !sta_ops)); wakeups++; }
 static void state_stub(struct annibale_sta_state *s) { s->phase = radio_joined ? ANNIBALE_STA_JOINED : ANNIBALE_STA_IDLE; }
 static void sta_save_standing(const struct annibale_sta_join *request) {
     assert(!sta_lock);
@@ -163,6 +163,41 @@ static bool run_worker_turn(void) {
     (void)next_dwell;
     (void)social;
     return true;
+}
+
+/* The existing worker is idle when the driver is withdrawn. */
+typedef void *thread_t;
+static unsigned sta_reads;
+static bool sta_thread_made = true;
+#define lck_mtx_sleep(...) abort()
+#define kernel_thread_start(...) (-1)
+#define KERN_SUCCESS 0
+#define thread_set_thread_name(t, n) ((void)sizeof(t))
+#define thread_deallocate(t) ((void)sizeof(t))
+#undef annibale_wifi_tell
+#define annibale_wifi_tell(...) ((void)0)
+''' + section('void\nannibale_sta_attach(', 'void\nannibale_sta_lost(') + r'''
+
+static void check_restart(const struct annibale_sta_ops *ops, bool power_off) {
+    assert(sta_on && !run_worker_turn());
+    event_count = completions = stub_power_calls = 0;
+    rejoin_enabled = false;
+    standing.ssid_length = 1;
+    assert(!annibale_sta_ask_scan(&(struct annibale_sta_scan){ 1 }));
+    assert(!annibale_sta_ask_scan(&(struct annibale_sta_scan){ 2 }));
+    assert(!annibale_sta_ask_join(&(struct annibale_sta_join){ 2 }));
+    if (power_off) assert(!annibale_sta_ask_power(false));
+    annibale_sta_attach(NULL);
+    assert(!sta_ops && !run_worker_turn() && standing.ssid_length == 1);
+    assert(event_count == 3 && completions == 2);
+    for (unsigned i = 0; i < event_count; i++) {
+        assert(event_kinds[i] == (i < 2 ? ANNIBALE_STA_SCAN_DONE : ANNIBALE_STA_JOIN_DONE));
+        assert(event_statuses[i] == ECANCELED);
+    }
+    annibale_sta_attach(ops);
+    if (power_off) assert(run_worker_turn() && stub_power_calls == 1 && !stub_power_last_on);
+    assert(!run_worker_turn() && sta_on == !power_off && event_count == 4);
+    assert(event_kinds[3] == ANNIBALE_STA_POWER && event_statuses[3] == !power_off);
 }
 
 /* 1 is the previous network. A request for 3 can arrive before the call for 2 returns. */
@@ -446,6 +481,8 @@ int main(void) {
     check_active_join(JOIN_OFF, 0, 0);
     check_active_join(JOIN_CYCLE, 0, 0);
     check_queued_user_join_cancel();
+    check_restart(&ops, false);
+    check_restart(&ops, true);
     return 0;
 }
 '''
@@ -473,4 +510,4 @@ with tempfile.TemporaryDirectory() as directory:
                        check=True)
         assert subprocess.run([str(path)], capture_output=True).returncode != 0, original
 
-print("station worker: scan FIFO, interrupted joins, fallback and deferred power-on passed")
+print("station worker: scan FIFO, interrupted joins, fallback, deferred power-on and restart passed")

@@ -1,25 +1,10 @@
 /*
- * The Wi-Fi card of the REDMI K90 (annibale, SM8750 "sun") hangs off a PCIe root complex, which
- * is the structural difference from the POCO X5 Pro: there bsd/dev/annibale_wifi.c
- * talks to the WCN6750 over SMEM, SMP2P, IPCC and PIL with no PCI anywhere. On this phone the
- * device tree's pcie0 (qcom,pci-msm, the merged decompile's line 34449 onward, the node
- * pcie@1c00000) is a DesignWare root complex whose endpoint is the WCN7850's wifi function: the
- * endpoint's device tree node wlan_kiwi (line 1005, qcom,cnss-kiwi) names supported-ids 0x1107
- * under vendor 0x17cb, and qcom,wlan-rc-num says root complex 0. A first conversation with the
- * card therefore means: read the link's state, read the card's identification out of its config
- * space, and read what its MHI bus says -- all before any firmware is downloaded. This file is
- * that survey, written blind against the vendor's own driver.
+ * REDMI K90 (annibale): PCIe root complex 0 connects the WCN7850 (17cb:1107).
+ * The board device tree names pcie@1c00000 and wlan_kiwi (qcom,cnss-kiwi).
  *
- * The vendor's driver for this exact node is drivers/pci/controller/pci-msm.c of the
- * kernel_oneplus_sm8750 branch "sixteen" (the device tree's compatible names it), and this file
- * takes its facts from it: the root complex's own config space (the DBI) is the dm_core window
- * (line 3650: the config base of the root complex's own bus is dm_core); the link is up when
- * dm_core + 0x80 (its PCIE20_CAP 0x70 plus 0x10 LINKCTRLSTATUS, lines 143-145) has bit 29, the
- * data link layer active (line 3459); the raw state machine reads parf + 0x1b0 masked to 0x3f
- * (lines 92, 3504); a DesignWare root complex reaches an endpoint's config space by programming
- * an iATU outbound window to a config type (its cfg_bdf remaps region 0 to bus 1 as type CFG0,
- * lines 3604-3622, register layout lines 173-180); and it refuses endpoint config access with
- * the link down, because such a request would hang the bus (line 3681). This file refuses too.
+ * The root complex exposes DBI at dm_core. As in pci-msm.c, check
+ * LINKCTRLSTATUS bit 29 before accessing endpoint configuration space
+ * through CFG0. A configuration read with the link down can hang the bus.
  *
  * The MHI part follows Linux 6.6: BAR0 of the card maps its register block (drivers/bus/mhi/
  * common.h lines 17-27: MHIREGLEN 0x00, MHIVER 0x08, MHICFG 0x10, CHDBOFF 0x18, ERDBOFF 0x20,
@@ -27,26 +12,11 @@
  * device state and bit 2 its fatal SYS_ERR (common.h 113-114); the states are RESET 0, READY 1,
  * M0 2, M1 3, M2 4, M3 5, M3_FAST 6, BHI 7 and SYS_ERR 0xff (include/linux/mhi.h 150-159).
  *
- * Writing discipline for a blind first run, same as the phone's other _hv files: the survey
- * steps are pure reads. Only two things are ever written, and both are given back before the
- * run ends: iATU region 0, saved whole and restored the way the vendor programs it (line 3593,
- * window off before touching it, enable written last), and the endpoint's BAR registers for the
- * sizing test, written all-ones and restored, every write read back. Nothing happens at all
- * unless a boot-arg asks:
- *
+ * The survey restores the iATU and BARs unless persistent power was requested.
  *   pcie=N   run steps 1 through N, clamped to 10.
  *
- *   step 1  read-only, the clock controller and the pin controller only: the two PCIe power
- *           domains, the root complex's clocks, and the six pins the device tree wires to the
- *           card (wlan-en 16, sw-ctrl 18 and 19, perst 102, clkreq 103, wake 104) as the boot
- *           firmware left them.
- *   step 2  read-only, the root complex itself, 30 s after step 1 so that the host has step 1's
- *           report if these reads stall the SoC, and only with both domains on and the cfg_ahb,
- *           slv_axi, mstr_axi and aux clocks running: the link state machine and the data link
- *           layer's own answer, the PHY's PHYSTATUS bit, 0 once ready (device tree qcom,phy-status-offset
- *           0x414 bit 6, lines 34483-34484), the root complex's own header read from the DBI,
- *           and the whole iATU window as the boot loader left it. (The first run of the survey
- *           with these reads in step 1, kernel 474d6e9, stopped answering USB 8 s into the boot.)
+ *   step 1  check both power domains, clocks and GPIOs before reading the controller.
+ *   step 2  inspect DBI, PHY and iATU only when cfg_ahb, slv_axi, mstr_axi and aux are running.
  *   step 3  the endpoint itself: with the link up (the vendor's rule), region 0 is remapped to
  *           CFG and the card's 64-byte header, capability list and BARs are read, with the
  *           sizing test -- 0x17cb:0x1107 is the WCN7850 the device tree expects.
@@ -191,8 +161,9 @@ wr(vm_offset_t address, uint32_t value)
  * which USB cannot recover, so step 2 reads none of them otherwise.
  */
 #define CBCR_CLK_OFF              (1u << 31)
+#define PCIE0_MSTR_AXI            0x6b030u
 static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
-	{ 0x6b040, "cfg_ahb" }, { 0x6b020, "slv_axi" }, { 0x6b030, "mstr_axi" }, { 0x6b044, "aux" },
+	{ 0x6b040, "cfg_ahb" }, { 0x6b020, "slv_axi" }, { PCIE0_MSTR_AXI, "mstr_axi" }, { 0x6b044, "aux" },
 	{ 0x6b01c, "slv_q2a_axi" }, { 0x6b054, "pipe" },
 };
 #define PCIE0_CLOCKS_NEEDED       4                 /* cfg_ahb, slv_axi, mstr_axi and aux */
@@ -330,12 +301,13 @@ domain_state(uint32_t value)
 	}
 }
 
-/* Whether the root complex's registers may be read: both domains on and the needed clocks running. */
+/* On SM8750 mstr_axi can be idle while the host still has an active vote
+ * (gcc-sm8750.c: BRANCH_HALT_SKIP). Cold probing still requires every clock. */
 static bool
-pcie_regs_readable(bool report)
+pcie_regs_readable(bool report, bool mhi)
 {
 	uint32_t a = rd(gcc + GDSC_PCIE0), b = rd(gcc + GDSC_PCIE0_PHY);
-	bool readable = (a & GDSC_PWR_ON) && (b & GDSC_PWR_ON);
+	bool readable = a != UINT32_MAX && b != UINT32_MAX && (a & GDSC_PWR_ON) && (b & GDSC_PWR_ON);
 
 	if (report) {
 		printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
@@ -350,6 +322,12 @@ pcie_regs_readable(bool report)
 			    (unsigned long)(GCC_PHYS + pcie0_clocks[i].offset), cbcr, (cbcr & CBCR_CLK_OFF) ? "off" : "running");
 		}
 		if (i < PCIE0_CLOCKS_NEEDED && (cbcr & CBCR_CLK_OFF)) {
+			if (mhi && cbcr != UINT32_MAX && pcie0_clocks[i].offset == PCIE0_MSTR_AXI) {
+				uint32_t votes = rd(gcc + 0x52008);
+				if (votes != UINT32_MAX && (votes & (1u << 1))) {
+					continue;
+				}
+			}
 			readable = false;
 		}
 	}
@@ -615,7 +593,7 @@ mhi_pcie_msi_report(char *text, unsigned size)
 	char route[240];
 
 	if (!mhi_pcie_radio() || gcc == 0 || parf == 0 || dm_core == 0 ||
-	    !pcie_regs_readable(false) || !gic_v3_spi_state(PCIE_GLOBAL_INTID, &enabled, &pending) ||
+	    !pcie_regs_readable(false, false) || !gic_v3_spi_state(PCIE_GLOBAL_INTID, &enabled, &pending) ||
 	    gic_v3_spi_route_report(PCIE_GLOBAL_INTID, "global", route, sizeof(route)) < 0) {
 		return -1;
 	}
@@ -800,7 +778,7 @@ read_apps_smmu_header(void)
 	uint32_t scr0, gbpa, gfsr, gfsynr0, gfsynr1, idr0, idr1;
 
 	mhi_pcie_pause("step 6: map apps SMMU global registers");
-	if (!pcie_regs_readable(true) || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
+	if (!pcie_regs_readable(true, false) || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
 	    ep_vendor != WCN_VENDOR || ep_device != WCN7850_DEVICE) {
 		printf("pcie: step 6: PCIe power, link or endpoint check failed; apps SMMU left unread\n");
 		return;
@@ -856,7 +834,7 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 	uint32_t bhi, bhie;
 
 	mhi_pcie_pause("step 5: BHI, BHIe and RID-to-SID registers");
-	if (!pcie_regs_readable(true)) {
+	if (!pcie_regs_readable(true, false)) {
 		printf("pcie: step 5: power or clocks unavailable; stopped\n");
 		return;
 	}
@@ -893,6 +871,23 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 }
 
 static void
+map_bar0(uint32_t where)
+{
+	vm_offset_t iatu = dm_core + IATU_OFF;
+	/* outbound region 1, memory: cpu == pci over the BAR (dw_pcie_prog_outbound_atu's layout) */
+	wr(iatu + IATU_CTRL2(1), 0);
+	wr(iatu + IATU_CTRL1(1), 0);
+	wr(iatu + IATU_LBAR(1), where);
+	wr(iatu + IATU_UBAR(1), 0);
+	wr(iatu + IATU_LAR(1), where + BAR0_SIZE - 1);
+	wr(iatu + IATU_LTAR(1), where);
+	wr(iatu + IATU_UTAR(1), 0);
+	wr(iatu + IATU_CTRL2(1), IATU_ENABLE);
+	printf("pcie: outbound region 1 maps %#x..%#x to the same PCI addresses (ctrl2 %#010x)\n", where,
+	    where + BAR0_SIZE - 1, rd(iatu + IATU_CTRL2(1)));
+}
+
+static void
 read_mhi(bool boot_status)
 {
 	vm_offset_t mhi;
@@ -919,19 +914,7 @@ read_mhi(bool boot_status)
 		return;
 	}
 	if (power) {
-		vm_offset_t iatu = dm_core + IATU_OFF;
-
-		/* outbound region 1, memory: cpu == pci over the BAR (dw_pcie_prog_outbound_atu's layout) */
-		wr(iatu + IATU_CTRL2(1), 0);
-		wr(iatu + IATU_CTRL1(1), 0);
-		wr(iatu + IATU_LBAR(1), where);
-		wr(iatu + IATU_UBAR(1), 0);
-		wr(iatu + IATU_LAR(1), where + BAR0_SIZE - 1);
-		wr(iatu + IATU_LTAR(1), where);
-		wr(iatu + IATU_UTAR(1), 0);
-		wr(iatu + IATU_CTRL2(1), IATU_ENABLE);
-		printf("pcie: outbound region 1 maps %#x..%#x to the same PCI addresses (ctrl2 %#010x)\n", where,
-		    where + BAR0_SIZE - 1, rd(iatu + IATU_CTRL2(1)));
+		map_bar0(where);
 	}
 	mhi = ml_io_map(where & ~0xfffUL, 0x1000 + (where & 0xfff));
 	if (mhi == 0) {
@@ -997,12 +980,54 @@ mhi_pcie_pause(const char *what)
 
 /* ---- step 10: the card, for the driver (annibale_lx.c) ------------------------------------------------- */
 
+bool
+mhi_pcie_link_active(void)
+{
+	if (!pcie_regs_readable(false, true)) {
+		return false;
+	}
+	uint32_t status = rd(dm_core + PCIE20_LINKCTRLSTATUS);
+	return status != UINT32_MAX && (status & LINK_ACTIVE) != 0;
+}
+
+bool
+mhi_pcie_endpoint_ready(void)
+{
+	return mhi_pcie_link_active() && ep_conf(0) == (WCN7850_DEVICE << 16 | WCN_VENDOR);
+}
+
 static struct mhi_pcie_card radio_card;         /* set when the driver is started on it */
 
 bool
 mhi_pcie_radio(void)
 {
 	return radio_card.bar0 != 0;
+}
+
+void
+mhi_pcie_stop_dma(void)
+{
+	/* Hold WLAN PERST (GPIO102) before ath12k releases its DMA buffers. */
+	mhi_pcie_assert_perst(tlmm);
+}
+
+bool
+mhi_pcie_retrain(void)
+{
+	struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
+	if (!mhi_pcie_power_up(&windows, true) || !mhi_pcie_link_active()) {
+		return false;
+	}
+	config_window();
+	if (!mhi_pcie_endpoint_ready()) {
+		return false;
+	}
+	assign_bar0();
+	if ((ep_bar0 & ~0xfu) != radio_card.bar0 || ep_bar1 != 0) {
+		return false;
+	}
+	map_bar0(radio_card.bar0);
+	return mhi_pcie_endpoint_ready();
 }
 
 /* the driver's power-up: the firmware to mission mode (step 7), QRTR on the IPCR channels (step 8), the card kept awake */
@@ -1012,7 +1037,6 @@ mhi_pcie_radio_boot(void)
 	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card) || !mhi_pcie_ipcr()) {
 		return EIO;
 	}
-	mhi_pcie_wake();
 	return 0;
 }
 
@@ -1069,7 +1093,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	mhi_pcie_pause("read the clock controller");
-	readable = pcie_regs_readable(true);
+	readable = pcie_regs_readable(true, false);
 	for (unsigned i = 0; i < sizeof(card_pins) / sizeof(card_pins[0]); i++) {
 		char what[48];
 
@@ -1084,11 +1108,11 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
 
 		printf("pcie: root complex 0 is off; pcie_power=1: powering it and the card up (mhi_pcie_power.c)\n");
-		if (!mhi_pcie_power_up(&windows)) {
+		if (!mhi_pcie_power_up(&windows, false)) {
 			printf("pcie: the power-up stopped; nothing more is read\n");
 			goto out;
 		}
-		readable = pcie_regs_readable(true);
+		readable = pcie_regs_readable(true, false);
 	}
 	if (!readable) {
 		printf("pcie: root complex 0 is powered down or unclocked, so its registers are left unread;\n"

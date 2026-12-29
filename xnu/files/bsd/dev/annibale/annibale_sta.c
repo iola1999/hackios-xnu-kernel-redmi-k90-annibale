@@ -49,7 +49,7 @@ static const struct annibale_sta_ops *sta_ops;   /* the station side, while ther
 static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
 static unsigned sta_reads;                      /* ... and so many others are in its state(), channels() or powersave() */
-static bool sta_on;                             /* the radio's power, as last asked for */
+static bool sta_on = true;                      /* the radio's power, as last asked for */
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_join, asked_leave;
@@ -82,7 +82,7 @@ annibale_sta_awdl_wake(void)
 #define ASKED_SCANS_MOST 8
 static struct annibale_sta_scan asked_scans[ASKED_SCANS_MOST];
 static unsigned asked_scans_head, asked_scans_count;
-static unsigned cancelled_scans;                /* accepted scans aborted by power-off; still owe SCAN_DONE */
+static unsigned cancelled_scans;                /* accepted scans still owed SCAN_DONE */
 static unsigned cancelled_joins;                /* queued user joins aborted before dequeue; still owe JOIN_DONE */
 static bool asked_join_user;                    /* true when asked_join came from annibale_sta_ask_join*() */
 static bool scan_current;                       /* only dequeuing a new scan can undo an intervening power-off */
@@ -216,6 +216,18 @@ sta_cancel_join_locked(bool notify_user)
 	bzero(&fallback, sizeof(fallback));
 }
 
+/* Only a completion event clears the corresponding IO80211 operation. */
+static void
+sta_report_cancelled(unsigned scans, unsigned joins)
+{
+	for (unsigned i = 0; i < scans; i++) {
+		annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, ECANCELED);
+	}
+	for (unsigned i = 0; i < joins; i++) {
+		annibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, ECANCELED);
+	}
+}
+
 static bool
 sta_wait_for_join_retry(const struct annibale_sta_ops *ops)
 {
@@ -345,13 +357,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_unlock(&sta_lock);
 
 		if (drop_scans != 0 || drop_joins != 0) {
-			/* IO80211 clears scan_in_progress / pending assoc only on completion events. */
-			for (unsigned i = 0; i < drop_scans; i++) {
-				annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, ECANCELED);
-			}
-			for (unsigned i = 0; i < drop_joins; i++) {
-				annibale_apple80211_event(ANNIBALE_STA_JOIN_DONE, ECANCELED);
-			}
+			sta_report_cancelled(drop_scans, drop_joins);
 		} else if (loss) {
 			if (ops->finish_loss == NULL || ops->finish_loss()) {
 				annibale_apple80211_event(ANNIBALE_STA_LINK, loss);
@@ -505,7 +511,9 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 		sta_ops = NULL;
 		pending_loss = 0;
 		asked_awdl = 0;
-		sta_cancel_join_locked(false);
+		/* The worker completes its in-flight request. Detach owns the rest, even if restart fails. */
+		sta_cancel_join_locked(true);
+		unsigned scans = cancelled_scans + asked_scans_count, joins = cancelled_joins;
 		asked_power = asked_leave = power_report_pending = false;
 		asked_scans_count = 0;
 		cancelled_scans = 0;
@@ -518,6 +526,7 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 		}
 		heard_count = 0;
 		lck_mtx_unlock(&sta_lock);
+		sta_report_cancelled(scans, joins);
 		return;
 	}
 	if (heard == NULL) {
@@ -538,17 +547,23 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 	}
 	lck_mtx_lock(&sta_lock);
 	sta_ops = ops;
-	sta_on = true;
+	bool power_on = sta_on;
+	if (!power_on) {
+		asked_power = true;
+		asked_power_on = false;
+	}
 	/* a driver that comes back attaches again: the standing network is joined then too, as on power-on */
 	annibale_wifi_tell("wifi: attach: rejoin %d, standing %u, asked_join %d\n", sta_rejoin(), standing.ssid_length, asked_join);
-	if (sta_rejoin() && standing.ssid_length != 0 && !asked_join) {
+	if (power_on && sta_rejoin() && standing.ssid_length != 0 && !asked_join) {
 		asked_join_what = standing;
 		asked_join = true;
 		asked_join_user = false;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
-	annibale_apple80211_event(ANNIBALE_STA_POWER, 1);
+	if (power_on) {
+		annibale_apple80211_event(ANNIBALE_STA_POWER, 1);
+	}
 }
 
 void

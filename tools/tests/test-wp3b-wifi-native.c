@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ROUNDUP2(x, y) (((x) + ((y) - 1)) & ~((y) - 1))
+#define roundup2(x, y) (((x) + ((y) - 1)) & ~((y) - 1))
 
 /* =========================================================================
  * Part 1: DesignWare PCIe Root Complex MSI Receiver & EP Capability Simulation
@@ -183,162 +183,69 @@ test_msi_w1c_and_alignment(void)
 	printf("[PASS] MSI W1C logic and pre/post-reset alignment verified successfully.\n\n");
 }
 
-/* =========================================================================
- * Part 2: Coherent DMA Recycling Pool Allocation Simulation (lx_base.c)
- * ========================================================================= */
-
-#define COHERENT_CHUNKS 128
-#define POOL_SIZE       (4 * 1024 * 1024)
-#define POOL_RINGS      (2 * 1024 * 1024)
-#define PAGE_SIZE_SIM   4096
-
-struct coherent_chunk {
-	void *va;
-	uint64_t pa;
-	size_t size;
-	bool in_use;
-};
-
-struct dma_pool {
-	uint8_t memory[POOL_SIZE];
+/* Exercise the driver allocator with the K90 ring layout. Packet memory is independent. */
+#define PAGE_SIZE 4096u
+#define POOL_RINGS (48u << 20)
+#define LX_ALIGN_NATURAL
+struct device;
+typedef uint64_t dma_addr_t;
+typedef size_t vm_size_t;
+typedef unsigned gfp_t;
+static bool locked;
+static void lx_os_lock(void) { assert(!locked); locked = true; }
+static void lx_os_unlock(void) { assert(locked); locked = false; }
+static struct {
+	uint8_t *memory;
 	uint64_t address;
 	uint32_t rings_used;
-	struct coherent_chunk chunks[COHERENT_CHUNKS];
-	unsigned chunk_count;
-};
-
-static void
-dma_pool_init(struct dma_pool *p, uint64_t base_phys)
-{
-	memset(p->memory, 0, sizeof(p->memory));
-	p->address = base_phys;
-	p->rings_used = 0;
-	p->chunk_count = 0;
-	memset(p->chunks, 0, sizeof(p->chunks));
-}
-
-static void *
-dma_alloc_coherent_sim(struct dma_pool *p, size_t size, uint64_t *dma_handle)
-{
-	size = ROUNDUP2(size, 64);
-	size_t align = size >= PAGE_SIZE_SIM ? PAGE_SIZE_SIM : 64;
-
-	/* 1. Search existing chunk recycling pool */
-	for (unsigned i = 0; i < p->chunk_count; i++) {
-		if (!p->chunks[i].in_use && p->chunks[i].size >= size &&
-		    p->chunks[i].size <= size + (size >= PAGE_SIZE_SIM ? PAGE_SIZE_SIM : 256)) {
-			p->chunks[i].in_use = true;
-			*dma_handle = p->chunks[i].pa;
-			void *va = p->chunks[i].va;
-			memset(va, 0, size);
-			return va;
-		}
-	}
-
-	/* 2. Carve from pool */
-	uint32_t at = (uint32_t)(ROUNDUP2(p->address + p->rings_used, align) - p->address);
-	if (at + size > POOL_RINGS) {
-		return NULL;
-	}
-	p->rings_used = at + (uint32_t)size;
-	if (p->chunk_count < COHERENT_CHUNKS) {
-		unsigned idx = p->chunk_count++;
-		p->chunks[idx].va = p->memory + at;
-		p->chunks[idx].pa = p->address + at;
-		p->chunks[idx].size = size;
-		p->chunks[idx].in_use = true;
-	}
-	memset(p->memory + at, 0, size);
-	*dma_handle = p->address + at;
-	return p->memory + at;
-}
-
-static void
-kmem_free_sim(struct dma_pool *p, void *address)
-{
-	if (address == NULL) {
-		return;
-	}
-	for (unsigned i = 0; i < p->chunk_count; i++) {
-		if (p->chunks[i].va == address) {
-			p->chunks[i].in_use = false;
-			return;
-		}
-	}
-}
+} pool;
+#include "lx_dma.inc"
 
 static void
 test_chunk_pool_allocation(void)
 {
-	printf("[TEST 2] Coherent DMA chunk pool allocation and recycling\n");
-
-	struct dma_pool pool;
-	dma_pool_init(&pool, 0x3b000000ULL);
-
-	uint64_t pa1 = 0, pa2 = 0, pa3 = 0;
-
-	/* First allocations carve from pool */
-	void *b1 = dma_alloc_coherent_sim(&pool, 256, &pa1);
-	assert(b1 != NULL);
-	assert(pool.chunk_count == 1);
-	uint32_t used_after_1 = pool.rings_used;
-
-	void *b2 = dma_alloc_coherent_sim(&pool, 4096, &pa2);
-	assert(b2 != NULL);
-	assert(pool.chunk_count == 2);
-	uint32_t used_after_2 = pool.rings_used;
-	assert(used_after_2 > used_after_1);
-
-	void *b3 = dma_alloc_coherent_sim(&pool, 512, &pa3);
-	assert(b3 != NULL);
-	assert(pool.chunk_count == 3);
-
-	/* Release b2 (4096 bytes) and b1 (256 bytes) */
-	kmem_free_sim(&pool, b2);
-	kmem_free_sim(&pool, b1);
-	assert(!pool.chunks[0].in_use);
-	assert(!pool.chunks[1].in_use);
-	assert(pool.chunks[2].in_use);
-
-	/* Allocate 256 bytes again: must reuse b1 without increasing rings_used */
-	uint64_t pa1_reuse = 0;
-	uint32_t used_before_reuse = pool.rings_used;
-	void *b1_reuse = dma_alloc_coherent_sim(&pool, 256, &pa1_reuse);
-	assert(b1_reuse == b1);
-	assert(pa1_reuse == pa1);
-	assert(pool.rings_used == used_before_reuse);
-	assert(pool.chunk_count == 3); /* No new chunk created */
-
-	/* Allocate 4096 bytes again: must reuse b2 without increasing rings_used */
-	uint64_t pa2_reuse = 0;
-	void *b2_reuse = dma_alloc_coherent_sim(&pool, 4096, &pa2_reuse);
-	assert(b2_reuse == b2);
-	assert(pa2_reuse == pa2);
-	assert(pool.rings_used == used_before_reuse);
-
-	/* Release all */
-	kmem_free_sim(&pool, b1_reuse);
-	kmem_free_sim(&pool, b2_reuse);
-	kmem_free_sim(&pool, b3);
-
-	/* Stress test: 500 allocate-free cycles must never exhaust pool memory */
-	uint32_t steady_used = pool.rings_used;
-	for (int iter = 0; iter < 500; iter++) {
-		uint64_t pa_iter = 0;
-		void *p_iter = dma_alloc_coherent_sim(&pool, 4096, &pa_iter);
-		assert(p_iter != NULL);
-		kmem_free_sim(&pool, p_iter);
-		assert(pool.rings_used == steady_used);
+	pool.memory = malloc(POOL_RINGS + PAGE_SIZE);
+	assert(pool.memory);
+	pool.address = 0xc770c000ULL;
+	pool.memory[POOL_RINGS] = 0x5a;
+	uint64_t first, next, small;
+	void *a = linux_dma_alloc_coherent(NULL, 256, &small, 0);
+	void *b = linux_dma_alloc_coherent(NULL, PAGE_SIZE, &first, 0);
+	assert(a && b && a != b && !(first & (PAGE_SIZE - 1)));
+	uint32_t used = pool.rings_used;
+	kmem_free(a, 256);
+	assert(linux_dma_alloc_coherent(NULL, 256, &next, 0) == a && small == next);
+	for (unsigned i = 0; i < 500; ++i) {
+		memset(b, 0xaa, PAGE_SIZE);
+		kmem_free(b, PAGE_SIZE);
+		assert(linux_dma_alloc_coherent(NULL, PAGE_SIZE, &next, 0) == b);
+		assert(next == first && pool.rings_used == used && !((uint8_t *)b)[PAGE_SIZE - 1]);
 	}
+	kmem_free(a, 256);
+	kmem_free(b, PAGE_SIZE);
+	assert(linux_dma_alloc_coherent(NULL, 8192, &next, 0) && !(next & 8191) && next != small);
+	lx_pool_release_rings();
 
-	/* Slack test: 256-byte chunk cannot satisfy 8192-byte request */
-	uint64_t pa_large = 0;
-	void *b_large = dma_alloc_coherent_sim(&pool, 8192, &pa_large);
-	assert(b_large != NULL);
-	assert(b_large != b1); /* Distinct chunk */
-	kmem_free_sim(&pool, b_large);
-
-	printf("[PASS] DMA chunk pool recycling and reuse verified successfully.\n\n");
+	/* The cookie converter needs more 4 KiB allocations than the reuse table
+	 * records. Test the large WCN7850 block sizes from the cold-start log. */
+	static const unsigned sizes[] = {7536640, 8454144, 299712, 262208, 2097152, 2097152,
+	    1048640, 1048640, 1048640, 229440, 65600, 65600, 65600, 65600, 65600, 65600, 65600, 65600};
+	uint32_t footprint = 0;
+	for (unsigned boot = 0; boot < 8; ++boot) {
+		for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+			assert(linux_dma_alloc_coherent(NULL, sizes[i], &next, 0));
+			if (i == 0) assert(next == 0xc7800000ULL);
+		}
+		for (unsigned i = 0; i < 256; ++i)
+			assert(linux_dma_alloc_coherent(NULL, PAGE_SIZE, &next, 0));
+		assert(!linux_dma_alloc_coherent(NULL, POOL_RINGS, &next, 0));
+		if (boot == 0) footprint = pool.rings_used;
+		assert(pool.rings_used == footprint && coherent_chunk_count == COHERENT_CHUNKS);
+		lx_pool_release_rings();
+		assert(!locked && !coherent_chunk_count && !pool.rings_used && pool.memory[POOL_RINGS] == 0x5a);
+	}
+	printf("[PASS] Reused DMA blocks and 8 driver lifetimes at %u bytes each\n", footprint);
+	free(pool.memory);
 }
 
 /* =========================================================================
