@@ -787,7 +787,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	struct xnuloader_device_identity dev_id;
 	xnuloader_resolve_device_identity(plat == &platform_annibale, BS, &dev_id);
-	print("device-id: %s\n", dev_id.derived ? "derived from hardware seed" : "fallback placeholder");
+	nvram_apply_annibale_serial(nvram_image, sizeof(nvram_image), &dev_id);
 
 	dt_begin(&w, "device-tree");
 	/*
@@ -800,9 +800,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	dt_prop_padded(&w, "serial-number", dev_id.serial_number, 32);
 	dt_prop_padded(&w, "mlb-serial-number", dev_id.mlb_serial_number, 32);
-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
-	dt_prop_padded(&w, "region-info", "LL/A", 32);
-	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
+	dt_prop_padded(&w, "model-number", id->model_number, 32);
+	dt_prop_padded(&w, "region-info", id->region_info, 32);
+	dt_prop_padded(&w, "regulatory-model-number", id->regulatory_model, 32);
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 

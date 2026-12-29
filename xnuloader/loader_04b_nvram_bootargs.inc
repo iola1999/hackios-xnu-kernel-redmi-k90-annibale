@@ -494,4 +494,38 @@ nvram_append_annibale_bootargs(const uint8_t *nvram_image, size_t image_size,
 	return appended;
 }
 
+/*
+ * Manual serial/MLB in NVRAM ("annibale-serial-number"/"annibale-mlb-serial-number")
+ * replace the hardware-derived values in the device tree; absent or malformed
+ * values leave the resolved identity untouched. Never print the values.
+ */
+static void
+nvram_apply_annibale_serial(const uint8_t *image, size_t image_size,
+    struct xnuloader_device_identity *out)
+{
+	size_t len = 0u;
+	const char *raw = nba_find_common_var(image, image_size,
+	    "annibale-serial-number", 22u, &len);
+	int overridden = raw != NULL && out != NULL &&
+	    xnuloader_custom_serial_valid(raw, len);
+	int mlb_overridden = 0;
+
+	if (overridden) {
+		memset(out->serial_number, 0, sizeof(out->serial_number));
+		memcpy(out->serial_number, raw, len);
+		out->serial_number[len] = '\0';
+	}
+	raw = nba_find_common_var(image, image_size,
+	    "annibale-mlb-serial-number", 26u, &len);
+	if (raw != NULL && out != NULL && xnuloader_custom_mlb_valid(raw, len)) {
+		memset(out->mlb_serial_number, 0, sizeof(out->mlb_serial_number));
+		memcpy(out->mlb_serial_number, raw, len);
+		out->mlb_serial_number[len] = '\0';
+		mlb_overridden = 1;
+	}
+	print("device-id: %s%s%s\n", overridden ? "serial overridden from NVRAM; " : "",
+	    mlb_overridden ? "mlb overridden from NVRAM; " : "",
+	    out != NULL && out->derived ? "other fields derived from hardware seed" : "fallback placeholder");
+}
+
 #endif /* _LOADER_04B_NVRAM_BOOTARGS_INC */

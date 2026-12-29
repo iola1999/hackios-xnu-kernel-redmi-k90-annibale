@@ -43,6 +43,38 @@ struct xnuloader_device_identity {
 	int      derived;
 };
 
+/* A manual override kept in NVRAM - "annibale-serial-number" - must be one
+ * 10-character uppercase Apple serial, the same shape as the generated one. */
+static inline int
+xnuloader_custom_serial_valid(const char *s, size_t len)
+{
+	if (s == NULL || len != XNULOADER_SERIAL_LEN) {
+		return 0;
+	}
+	for (size_t i = 0; i < len; i++) {
+		char c = s[i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static inline int
+xnuloader_custom_mlb_valid(const char *s, size_t len)
+{
+	if (s == NULL || (len != XNULOADER_MLB_LEN && len != XNULOADER_MLB_LEN + 1u)) {
+		return 0;
+	}
+	for (size_t i = 0; i < len; i++) {
+		char c = s[i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
 /* ---- Freestanding FIPS 180-4 SHA-256 ------------------------------------ */
 
 static inline uint32_t
