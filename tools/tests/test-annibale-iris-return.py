@@ -259,7 +259,7 @@ static void annibale_ir_quiesce(void) { }
 static void annibale_nfc_quiesce(void) { }
 static void annibale_fp_quiesce(void) { }
 static bool annibale_camera_return_quiesce(void) { return !named("camera_unquiesced"); }
-static bool annibale_modem_return_quiesce(void) { return true; }
+static bool annibale_modem_return_quiesce(void) { return !named("modem_unquiesced"); }
 static void MiniIOMobileFramebufferPowerOff(void) { display_calls++; }
 static bool MiniIOMobileFramebufferQuiesce(void) { display_calls++; return !named("display_unquiesced"); }
 #define GENERIC_GIC_V3_IRQ 1
@@ -336,8 +336,9 @@ int main(int argc, char **argv)
         return 0;
     }
     bool expected = true;
-    if (named("never_started") || named("camera_unquiesced") ||
-        named("display_unquiesced") || named("its_unquiesced") || named("ufs_unquiesced")) {
+    bool idle = named("never_started") || named("camera_unquiesced") || named("modem_unquiesced") ||
+        named("display_unquiesced") || named("its_unquiesced") || named("ufs_unquiesced");
+    if (idle) {
         g_iris.pas_shutdown_required = g_iris.pas_authed = false;
         g_iris.smmu_owned = g_iris.smmu_ready = false;
         g_iris.dma_shutdown_unconfirmed = false;
@@ -369,9 +370,7 @@ int main(int argc, char **argv)
     if (named("fault_non_pixel") || named("fault_pixel") ||
         named("sctlr_rejected") || named("tlb_timeout")) expected = false;
     auth_case = !strncmp(case_name, "auth_", 5);
-    bool want_shutdown = !named("never_started") && !named("smmu_only") &&
-        !named("previously_shutdown") && !named("camera_unquiesced") && !named("stop_timeout") &&
-        !named("display_unquiesced") && !named("its_unquiesced") && !named("ufs_unquiesced");
+    bool want_shutdown = !idle && !named("smmu_only") && !named("previously_shutdown") && !named("stop_timeout");
     if (auth_case) {
         g_iris.pas_authed = g_iris.pas_shutdown_required = false;
         g_iris.dma_shutdown_unconfirmed = false;
@@ -388,6 +387,7 @@ int main(int argc, char **argv)
     bool want_dma_retained = (g_iris.dma_shutdown_unconfirmed || want_shutdown) && !expect_power_off;
     bool want_cam_retained = named("camera_unquiesced");
     uint64_t want_return_code = !expected || want_dma_retained ? 9u : want_cam_retained ? 10u :
+        named("modem_unquiesced") ? 4u :
         named("its_unquiesced") ? 11u : named("display_unquiesced") ? 12u : named("ufs_unquiesced") ? 13u : 0u;
     bool original_required = g_iris.pas_shutdown_required;
     memcpy(initial, registers, sizeof(registers));
@@ -418,7 +418,7 @@ int main(int argc, char **argv)
             assert((registers[209u * 4096u / 4u] & 1u) == 0);
         }
     }
-    if (named("never_started") || named("previously_shutdown") || named("camera_unquiesced") || named("stop_timeout")) assert(mmio_writes == 0);
+    if (idle || named("previously_shutdown") || named("stop_timeout")) assert(mmio_writes == 0);
     if (named("second_return")) {
         unsigned previous_writes = mmio_writes;
         assert(!annibale_iris_return_quiesce());
@@ -448,7 +448,7 @@ CASES = ['never_started', 'smmu_only', 'pending_auth', 'authed_only', 'success',
          'wrong_route', 'bad_mapping', 'bad_geometry', 'sctlr_invalid',
          'sctlr_rejected', 'tlb_timeout', 'tlb_delayed', 'auth_success',
          'auth_init_fail', 'auth_mem_fail', 'auth_transport_fail', 'auth_firmware_fail',
-         'camera_unquiesced', 'power_off', 'pipe_busy', 'noc_timeout', 'domain_timeout', 'clock_invalid',
+         'camera_unquiesced', 'modem_unquiesced', 'power_off', 'pipe_busy', 'noc_timeout', 'domain_timeout', 'clock_invalid',
          'stop_timeout', 'display_unquiesced', 'its_unquiesced', 'ufs_unquiesced',
          'rest_confirmed', 'rest_unconfirmed', 'rest_not_ready']
 

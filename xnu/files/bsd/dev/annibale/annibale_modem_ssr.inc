@@ -143,12 +143,13 @@ static bool
 modem_start(void)
 {
 	modem_bringup_sequence();
-	if (!mpss_pas_fw_authed && mpss_proxy_held != 0 && os_atomic_load(&modem_pas_metadata, seq_cst) == MODEM_PAS_IDLE) {
+	if (!mpss_pas_fw_authed && mpss_proxy_held != 0 && modem_pas_claim()) {
 		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
 		(void)mpss_drop_proxy_votes();
 		if (!mpss_pas_dtb_authed) {
 			modem_dsm_unassign();
 		}
+		modem_pas_finish(true);
 	}
 	return mpss_pas_fw_authed;
 }

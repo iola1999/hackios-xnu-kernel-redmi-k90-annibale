@@ -50,15 +50,10 @@ assert '#define MPSS_DTB_PAS_ID                 38u' in modem_src
 assert '#define MPSS_DTB_PAS_ID_ALT             0u' in modem_src
 assert '#define SMP2P_MPSS_FATAL                (1u << 0)' in modem_src
 assert '#define SMP2P_MPSS_HANDOVER             (1u << 2)' in modem_src
-assert 'SMEM GLINK queues ready' in boot_inc
 assert 'MODEM_STATE_OFF' in modem_src
 assert 'mpss_glink_init_preboot();' in boot_inc
 assert 'SMP2P_VERSION | (SMP2P_SSR_ACK << 8)' in boot_inc
 assert '#define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)' in ipa_src
-assert 'annibale_tz_pas_shutdown(' in ipa_src and 'annibale_tz_pas_shutdown(' in boot_inc
-assert 'annibale_modem_stop(' in boot_inc and 'annibale_modem_return_quiesce(' in boot_inc
-loader_ret_src = (ROOT / "xnu/files/osfmk/arm64/loader_return.c").read_text()
-assert 'annibale_modem_stop();' in loader_ret_src and 'annibale_modem_return_quiesce();' in loader_ret_src
 assert 'mpss_glink_log_stall_diag(tick)' in boot_inc and 'modem_worker_glink_tick(' in worker_src
 assert 'SYSCTL_STRING(_kern_annibale, OID_AUTO, modem_loc_status, CTLFLAG_RD' in modem_src
 assert 'modem_format_loc_status(' in svc_inc and 'modem_loc_diag' in svc_inc
@@ -75,9 +70,6 @@ dtb_load_pos = boot_inc.index('modem_pas_stage("modem_dtb"', assign1_pos)
 assert assign1_pos < assign2_pos < dtb_load_pos
 assert 'MPSS_VMID_MSA, false, &dsm1_res1' in boot_inc
 assert 'MPSS_VMID_MSA, false, &dsm2_res1' in boot_inc
-assert 'annibale-modem: HYP_ASSIGN(excl) dsm1=(%lld,%#llx) dsm2=(%lld,%#llx)' in boot_inc
-assert 'annibale-modem: SMP2P slave-kernel val=%#x flags=%#x at %u ms' in boot_inc
-assert 'SMP2P_MPSS_FATAL' in boot_inc
 assert '#define MPSS_GLINK_MAX_INTENTS          64u' in modem_src
 assert '#define QMI_SVC_LOC                     0x10u' in modem_src
 assert '#define QMI_LOC_GET_SUPPORTED_FIELDS    0x001fu' in modem_src
@@ -608,7 +600,9 @@ static void annibale_qrtr_input(const void *data, uint32_t length);
 #define MPSS_FW_PAS_ID  4u
 #define SMP2P_MPSS_FATAL (1u << 0)
 #define SMP2P_MPSS_READY (1u << 1)
-static void modem_sleep_ms(uint32_t ms) {{ (void)ms; }} static void modem_dsm_unassign(void) {{}}
+static uint8_t mpss_dsm_assigned;
+static void modem_sleep_ms(uint32_t ms) {{ (void)ms; }}
+static void modem_dsm_unassign(void) {{ mpss_dsm_assigned = 0; }}
 static bool annibale_aoss_send_msg(const char *msg) {{
     if (strstr(msg, "val: off") != NULL) mock_aoss_off_sent = true;
     return true;

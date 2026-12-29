@@ -15,6 +15,7 @@
 #include <machine/atomic.h>
 #include <kern/cpu_number.h>
 #include <kern/debug.h>
+#include <kern/sched_prim.h>
 #include <kern/startup.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
@@ -1022,25 +1023,31 @@ loader_return(void)
 	loader_jump(held_device == 0 ? 0 : 3, held_device);
 }
 
-/* iOS shuts down (poweroff) or restarts: the loader is told which, then the run ends as loader_return does. */
+static void
+loader_return_with_intent(uint64_t intent)
+{
+	/* PSCI can transfer the rest of the return to an interrupt on the boot CPU. */
+	if (!loader_panicked && preemption_enabled()) {
+		annibale_modem_stop();
+		annibale_usb_graceful_quiesce();
+	}
+	loader_return_intent = LOADER_INTENT_MAGIC | intent;
+	loader_return();
+}
+
 void loader_return_for(bool poweroff);
+void loader_return_by_gesture(void);
 
 void
 loader_return_for(bool poweroff)
 {
-	annibale_usb_graceful_quiesce();
-	loader_return_intent = LOADER_INTENT_MAGIC | (poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART);
-	loader_return();
+	loader_return_with_intent(poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART);
 }
-
-/* A person held five fingers on the screen: the loader is told so, then the run ends as loader_return does. */
-void loader_return_by_gesture(void);
 
 void
 loader_return_by_gesture(void)
 {
-	loader_return_intent = LOADER_INTENT_MAGIC | LOADER_INTENT_GESTURE;
-	loader_return();
+	loader_return_with_intent(LOADER_INTENT_GESTURE);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */

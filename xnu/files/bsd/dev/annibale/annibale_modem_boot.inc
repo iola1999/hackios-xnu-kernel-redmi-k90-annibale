@@ -944,6 +944,13 @@ modem_bringup_sequence(void)
 	mpss_glink_init_preboot();
 
 	/* qcom_q6v5_pas.ko adsp_start() assigns DSM 1 & 2 (region_assign_shared=0) on every start after stop unassigns them. */
+	if (!modem_pas_claim()) {
+		return;
+	}
+	if (os_atomic_load(&mpss_stopping, seq_cst)) {
+		modem_pas_finish(true);
+		return;
+	}
 	if (mpss_dsm_assigned != 3u) {
 		int64_t dsm1_rc = 0, dsm2_rc = 0;
 		uint64_t dsm1_res1 = 0, dsm2_res1 = 0;
@@ -960,10 +967,12 @@ modem_bringup_sequence(void)
 		}
 		printf("annibale-modem: HYP_ASSIGN(excl) dsm1=(%lld,%#llx) dsm2=(%lld,%#llx)\n",
 		    dsm1_rc, dsm1_res1, dsm2_rc, dsm2_res1);
-		if (mpss_dsm_assigned != 3u) {
-			modem_log_tz_diag();
-			return;
-		}
+	}
+	bool assigned = mpss_dsm_assigned == 3u;
+	modem_pas_finish(true);
+	if (!assigned) {
+		modem_log_tz_diag();
+		return;
 	}
 
 	if (!modem_pas_stage("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
@@ -1112,19 +1121,20 @@ modem_worker_glink_tick(unsigned tick, bool *smp2p_seen, uint32_t *smp2p_val, ui
 }
 
 static bool
-modem_pas_shutdown_active(bool send_aoss_off)
+modem_pas_shutdown_active(bool graceful)
 {
 	bool terminal = true, ok = true;
 
 	if (!modem_pas_claim()) {
 		return false;
 	}
-	if (!mpss_pas_fw_authed && !mpss_pas_dtb_authed) {
-		modem_dsm_unassign();
-		modem_pas_finish(true);
-		return true;
+	bool active = mpss_pas_fw_authed || mpss_pas_dtb_authed;
+	if (active) {
+		smp2p_mpss_set_stop();
+		if (graceful) {
+			modem_sleep_ms(50);
+		}
 	}
-	smp2p_mpss_set_stop();
 	if (mpss_pas_fw_authed) {
 		uint64_t res1 = 0;
 		int64_t rc = annibale_tz_pas_shutdown(MPSS_FW_PAS_ID, &res1, &terminal);
@@ -1147,12 +1157,14 @@ modem_pas_shutdown_active(bool send_aoss_off)
 			ok = false;
 		}
 	}
-	if (ok && send_aoss_off) {
-		(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
-	}
-	if (ok) {
+	/* DSM release takes the IPA mutexes. After CPU stop, keep any outstanding region until reset. */
+	if (ok && graceful) {
+		if (active) {
+			(void)annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: off}");
+		}
 		modem_dsm_unassign();
 	}
+	ok = ok && mpss_dsm_assigned == 0;
 	modem_pas_finish(terminal);
 	return ok;
 }
@@ -1167,12 +1179,6 @@ annibale_modem_stop(void)
 		return;
 	}
 	annibale_ipa_modem_stop();
-	if (os_atomic_load(&modem_pas_metadata, seq_cst) != MODEM_PAS_IDLE ||
-	    (!mpss_pas_fw_authed && !mpss_pas_dtb_authed)) {
-		return;
-	}
-	smp2p_mpss_set_stop();
-	modem_sleep_ms(50);
 	(void)modem_pas_shutdown_active(true);
 }
 

@@ -15,6 +15,7 @@ voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
 ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
 proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
 worker_inc = (ANNIBALE / "annibale_modem_worker.inc").read_text()
+loader = (ROOT / "xnu/files/osfmk/arm64/loader_return.c").read_text()
 
 
 def between(text, start, end):
@@ -52,6 +53,8 @@ read_slave = between(boot_inc, "static bool\nsmp2p_mpss_read_slave(", "static vo
 assert "mpss_smp2p_ssr_epoch++;" in read_slave
 glink_tick = between(boot_inc, "static void\nmodem_worker_glink_tick(", "static bool\nmodem_pas_shutdown_active(")
 pas_stop = between(boot_inc, "static bool\nmodem_pas_shutdown_active(", "#endif /* _ANNIBALE_MODEM_BOOT_INC_ */")
+intent = loader[loader.index("#define LOADER_INTENT_MAGIC"):loader.index("loader_return_intent;") + len("loader_return_intent;")]
+halt = loader[loader.index("static void\nloader_return_with_intent("):loader.index("void\nloader_checkpoint(")]
 real_bringup = bringup.replace("modem_bringup_sequence(", "real_modem_bringup_sequence(", 1)
 wds_refresh_decl = between(uim_inc, "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 voice_call_decl = between(voice_inc, "static int modem_voice_call_id", "static void\nmodem_voice_handle_rx(")
@@ -451,7 +454,9 @@ static struct bbq_result get_nas_client(void) {{
     return r;
 }}
 
-static void annibale_ipa_modem_stop(void) {{}}
+static bool loader_panicked, can_sleep = true, returned_safe;
+static bool preemption_enabled(void) {{ return can_sleep; }}
+static void annibale_ipa_modem_stop(void) {{ assert(preemption_enabled() && !loader_panicked); }}
 static unsigned offline_syncs;
 static void annibale_bb_modem_sync(void) {{
     assert(mpss_glink_lock == 0 && modem_lock == 0 && !mpss_transport_attached);
@@ -497,6 +502,7 @@ static uint8_t mpss_dsm_assigned;
 static int64_t mock_dsm_assign_rc[2], mock_dsm_unassign_rc[2];
 static uint64_t mock_dsm_assign_res1[2], mock_dsm_unassign_res1[2];
 static int64_t annibale_tz_assign_mem(uint64_t pa, uint64_t sz, uint32_t peer_vmid, bool shared, uint64_t *res1_out) {{
+    assert(modem_pas_metadata == MODEM_PAS_BUSY);
     unsigned idx = (pa == MPSS_DSM1_MEM_PHYS && sz == MPSS_DSM1_MEM_SIZE) ? 0u : 1u;
     assert((idx == 0u || (pa == MPSS_DSM2_MEM_PHYS && sz == MPSS_DSM2_MEM_SIZE)) && peer_vmid == MPSS_VMID_MSA && !shared);
     ev("assign dsm%u", idx + 1u);
@@ -504,6 +510,8 @@ static int64_t annibale_tz_assign_mem(uint64_t pa, uint64_t sz, uint32_t peer_vm
     return mock_dsm_assign_rc[idx];
 }}
 static int64_t annibale_tz_unassign_mem(uint64_t pa, uint64_t sz, uint32_t src_vmid, uint64_t *res1_out) {{
+    assert(preemption_enabled() && !loader_panicked);
+    assert(modem_pas_metadata == MODEM_PAS_BUSY);
     unsigned idx = (pa == MPSS_DSM1_MEM_PHYS && sz == MPSS_DSM1_MEM_SIZE) ? 0u : 1u;
     assert((idx == 0u || (pa == MPSS_DSM2_MEM_PHYS && sz == MPSS_DSM2_MEM_SIZE)) && src_vmid == MPSS_VMID_MSA);
     ev("unassign dsm%u", idx + 1u);
@@ -553,6 +561,14 @@ static int annibale_ipa_modem_ssr_stop(void) {{
 static void annibale_modem_kick(void) {{ modem_kicks++; ev("kick"); }}
 static void smp2p_mpss_set_stop(void) {{ ev("smp2p stop"); }}
 {pas_stop}
+{intent}
+static void annibale_usb_graceful_quiesce(void) {{ assert(preemption_enabled() && !loader_panicked); ev("usb stop"); }}
+static void loader_return(void) {{
+    can_sleep = false;
+    ev("stop cpus");
+    returned_safe = annibale_modem_return_quiesce();
+}}
+{halt}
 static uint16_t modem_uim_config_txn;
 static void modem_pin_invalidate(bool session) {{ assert(session); }}
 {voice_call_decl}
@@ -593,6 +609,9 @@ static void bringup_fast_fatal(void) {{ set_theirs_raw(SMP2P_SSR_ACK, SMP2P_FLAG
 
 static void running_state(void) {{
     offline_syncs = 0;
+    can_sleep = true;
+    loader_panicked = false;
+    mpss_dsm_assigned = 0;
     modem_pas_metadata = MODEM_PAS_IDLE;
     mpss_pas_fw_authed = mpss_pas_dtb_authed = true;
     mpss_running = true;
@@ -905,7 +924,8 @@ int main(void) {{
     assert(mpss_offline && mpss_dsm_assigned == 1u && find_ev("unassign dsm2") >= 0);
     assert(find_ev("bringup") < 0 && strstr(last_log, "DSM still assigned"));
     mock_dsm_unassign_rc[0] = 0;
-    assert(annibale_modem_return_quiesce() == ipa_return_safe && !mpss_dsm_assigned);
+    annibale_modem_stop();
+    assert(!mpss_dsm_assigned && annibale_modem_return_quiesce() == ipa_return_safe);
     ipa_q6_halt_on = false;
     ipa_return_safe = true;
 
@@ -970,7 +990,30 @@ int main(void) {{
     assert(!annibale_modem_return_quiesce() && n_events == 0);
 
 {tz_tests}
-    /* 13. Gap A: DSM1/DSM2 unassign on crash/stop/return_quiesce/failed-start, and re-assign on next start. */
+    /* 13. DSM release requires thread context, including when iOS requests the restart. */
+    const unsigned requests[] = {{LOADER_INTENT_RESTART, LOADER_INTENT_POWEROFF, LOADER_INTENT_GESTURE}};
+    for (unsigned i = 0; i < 3; i++) {{
+        running_state();
+        mpss_dsm_assigned = 3u;
+        if (requests[i] == LOADER_INTENT_GESTURE) loader_return_by_gesture();
+        else loader_return_for(requests[i] == LOADER_INTENT_POWEROFF);
+        assert(loader_return_intent == (LOADER_INTENT_MAGIC | requests[i]) && returned_safe);
+        assert(find_ev("PAS_SHUTDOWN 4") >= 0 && find_ev("PAS_SHUTDOWN 38") > find_ev("PAS_SHUTDOWN 4"));
+        assert(find_ev("unassign dsm1") > find_ev("PAS_SHUTDOWN 38") && find_ev("unassign dsm2") > find_ev("unassign dsm1"));
+        assert(find_ev("stop cpus") > find_ev("unassign dsm2") && find_ev("usb stop") >= 0 && !mpss_dsm_assigned);
+    }}
+
+    for (unsigned i = 0; i < 2; i++) {{
+        running_state();
+        mpss_dsm_assigned = 3u;
+        loader_panicked = i == 0;
+        can_sleep = i == 0;
+        loader_return_for(true);
+        assert(loader_return_intent == (LOADER_INTENT_MAGIC | LOADER_INTENT_POWEROFF) && !returned_safe);
+        assert(find_ev("usb stop") < 0 && find_ev("stop cpus") == 0 && mpss_dsm_assigned == 3u);
+        assert(!mpss_pas_fw_authed && !mpss_pas_dtb_authed && find_ev("aoss off") < 0);
+    }}
+
     running_state();
     mpss_restart_count = 0;
     mpss_dsm_assigned = 3u;
@@ -991,7 +1034,7 @@ int main(void) {{
     assert(mpss_dsm_assigned == 3u && find_ev("unassign dsm1") < 0 && find_ev("unassign dsm2") < 0);
     pas_fail_left = 0;
 
-    /* Partial unassign failure on normal stop keeps the failed bit set, retried cleanly on return_quiesce. */
+    /* Keep failed assignments until reset. Late quiesce runs on the boot CPU's interrupt stack. */
     running_state();
     mpss_dsm_assigned = 3u;
     mock_dsm_unassign_rc[1] = -22;
@@ -999,8 +1042,8 @@ int main(void) {{
     assert(mpss_dsm_assigned == 2u && find_ev("unassign dsm1") >= 0 && find_ev("unassign dsm2") >= 0);
     mock_dsm_unassign_rc[1] = 0;
     n_events = 0;
-    assert(annibale_modem_return_quiesce());
-    assert(mpss_dsm_assigned == 0u && find_ev("unassign dsm1") < 0 && find_ev("unassign dsm2") >= 0);
+    can_sleep = false;
+    assert(!annibale_modem_return_quiesce() && mpss_dsm_assigned == 2u && !n_events);
 
     /* Failed bringup after partial DSM assign rolls back ONLY the assigned region on modem_start(). */
     running_state();
