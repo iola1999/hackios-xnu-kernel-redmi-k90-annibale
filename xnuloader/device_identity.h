@@ -75,6 +75,35 @@ xnuloader_custom_mlb_valid(const char *s, size_t len)
 	return 1;
 }
 
+/* A manual MAC in NVRAM is a canonical six-byte address, e.g. 02:11:22:33:44:55. */
+static inline int
+xnuloader_custom_mac_parse(const char *s, size_t len, uint8_t out[6])
+{
+	if (s == NULL || out == NULL || len != 17u) {
+		return 0;
+	}
+	for (size_t i = 0; i < 6u; i++) {
+		unsigned int hi, lo;
+		char a = s[i * 3u];
+		char b = s[i * 3u + 1u];
+
+		if (i < 5u && s[i * 3u + 2u] != ':') {
+			return 0;
+		}
+		hi = (a >= '0' && a <= '9') ? (unsigned int)(a - '0') :
+		    (a >= 'A' && a <= 'F') ? (unsigned int)(a - 'A' + 10) :
+		    (a >= 'a' && a <= 'f') ? (unsigned int)(a - 'a' + 10) : 16u;
+		lo = (b >= '0' && b <= '9') ? (unsigned int)(b - '0') :
+		    (b >= 'A' && b <= 'F') ? (unsigned int)(b - 'A' + 10) :
+		    (b >= 'a' && b <= 'f') ? (unsigned int)(b - 'a' + 10) : 16u;
+		if (hi >= 16u || lo >= 16u) {
+			return 0;
+		}
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return 1;
+}
+
 /* ---- Freestanding FIPS 180-4 SHA-256 ------------------------------------ */
 
 static inline uint32_t

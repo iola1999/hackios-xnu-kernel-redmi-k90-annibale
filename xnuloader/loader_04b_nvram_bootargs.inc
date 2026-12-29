@@ -509,6 +509,9 @@ nvram_apply_annibale_serial(const uint8_t *image, size_t image_size,
 	int overridden = raw != NULL && out != NULL &&
 	    xnuloader_custom_serial_valid(raw, len);
 	int mlb_overridden = 0;
+	int wifi_overridden = 0;
+	int bt_overridden = 0;
+	uint8_t mac[6];
 
 	if (overridden) {
 		memset(out->serial_number, 0, sizeof(out->serial_number));
@@ -523,8 +526,22 @@ nvram_apply_annibale_serial(const uint8_t *image, size_t image_size,
 		out->mlb_serial_number[len] = '\0';
 		mlb_overridden = 1;
 	}
-	print("device-id: %s%s%s\n", overridden ? "serial overridden from NVRAM; " : "",
+	raw = nba_find_common_var(image, image_size,
+	    "annibale-wifi-mac", 17u, &len);
+	if (raw != NULL && out != NULL && xnuloader_custom_mac_parse(raw, len, mac)) {
+		memcpy(out->wifi_mac, mac, sizeof(out->wifi_mac));
+		wifi_overridden = 1;
+	}
+	raw = nba_find_common_var(image, image_size,
+	    "annibale-bt-mac", 15u, &len);
+	if (raw != NULL && out != NULL && xnuloader_custom_mac_parse(raw, len, mac)) {
+		memcpy(out->bt_mac, mac, sizeof(out->bt_mac));
+		bt_overridden = 1;
+	}
+	print("device-id: %s%s%s%s%s\n", overridden ? "serial overridden from NVRAM; " : "",
 	    mlb_overridden ? "mlb overridden from NVRAM; " : "",
+	    wifi_overridden ? "wifi MAC overridden from NVRAM; " : "",
+	    bt_overridden ? "bt MAC overridden from NVRAM; " : "",
 	    out != NULL && out->derived ? "other fields derived from hardware seed" : "fallback placeholder");
 }
 
