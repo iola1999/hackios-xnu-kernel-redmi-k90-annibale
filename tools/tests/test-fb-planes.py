@@ -124,7 +124,7 @@ static void pair() {
     assert(fbd.current == u && fbd.under.surface == v && fbd.under.uiSwap == 1);
     assert(fbd.island && fbd.islandFirst == 5);
     for (unsigned n = 0; n < 2; ++n) {
-        assert(stage(n, 4) == 0x4342 && stage(n, 5) == 0xc040 && stage(n, 6) == 0x0201);
+        assert(stage(n, 4) == 0x4342 && stage(n, 5) == 0x4140 && stage(n, 6) == 0x0201);
         assert(stage(n, 5, DIM_STAGE_OP) == 0x600 && stage(n, 4, DIM_STAGE_OP) == 0x400);
         assert(fbs_translate(reg(n + 2, FLIP_SSPP_SRC0_ADDR)) == v->memory->pa + PAGE_SIZE);
         assert(fbs_translate(reg(n, FLIP_SSPP_SRC0_ADDR)) == u->memory->pa + PAGE_SIZE);
@@ -133,7 +133,7 @@ static void pair() {
         assert(reg(n + 2, FLIP_QSEED3_OFFSET + FLIP_QSEED3_OP_MODE) & FLIP_QSEED3_OP_ENABLE);
     }
     assert((reg(3, FLIP_SSPP_OUT_XY) & 65535u) == PANEL_W / 2);
-    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0xd0006);
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0xf0006);
     assert(flip.flush == (0x3u | 0x4u | (1u << 18) | 0xc0u | FLIP_CTL_FLUSH_CTL));
     assert(!fbd_planes_show(v2,u2,crop,dst,99,3));
     latch();
@@ -193,7 +193,6 @@ static void pair() {
     flip.drew = false; fbd_copy_result(flip.drew); flip_present(4);
     assert(fbd.under.surface == v2 && fbd.current == u2);
     gFlushTaken = false;
-    assert(flip_dpu_scale_fallback());
     flip.drew = true; fbd_copy_result(flip.drew); flip_present(5);
     assert(fbd.under.previous == v2 && !fbd.under.surface && !fbd.current);
     assert(!flip_taken(100, false));
@@ -253,7 +252,7 @@ static void refusal() {
     corrupt = true;
     assert(!fbd_planes_show(v,u,crop,dst,2,3));
     assert(!fbd.under.surface && stage(0,4) == 0xc0c0 && stage(0,5,DIM_STAGE_OP) == 0x400);
-    assert(flip_rd(FLIP_CTL(0)+FLIP_CTL_FETCH_ACTIVE) == 0x10006);
+    assert(flip_rd(FLIP_CTL(0)+FLIP_CTL_FETCH_ACTIVE) == 0x30006);
     printf("DMA and mixer contention, format, alias, bounds, dim and readback rejection: PASS\n");
 }
 int main() {

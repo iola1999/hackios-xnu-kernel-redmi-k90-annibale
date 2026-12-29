@@ -470,7 +470,7 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t t
 
 /* MiniFramebufferFlip.inc's, with the direct path's address where it has one */
 static uint64_t fbd_scanout_base(uint64_t splash);
-static uint32_t fbd_take_pending_flush(void);
+static uint32_t fbd_hud_take_pending_flush(void);
 
 static void flip_program(int which)
 {
@@ -481,8 +481,8 @@ static void flip_program(int which)
             flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t)(base + flip.offset[p]));
         }
     }
-    uint32_t extra_flush = fbd_take_pending_flush();
-    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | extra_flush);
+    uint32_t hud_flush = fbd_hud_take_pending_flush();
+    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | hud_flush);
     if (flip.needStart) {
         flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
     }
@@ -730,36 +730,15 @@ static void test_split_input(void)
                 s->info.bytesPerRow, s->info.pixelFormat, 1, 0, width, DISPLAY_H,
                 0, 0, PANEL_W, PANEL_H, PANEL_W, PANEL_H));
         }
-        uint32_t b = FLIP_MDP + flipPipe[0].base;
-        assert((flip_rd(b + FLIP_SSPP_SRC_SIZE) & 0xffff) == (uint32_t)width);
-        assert((flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == (uint32_t)width);
-        assert((flip_rd(b + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == (uint32_t)width);
-        assert((flip_rd(b + FLIP_SSPP_OUT_SIZE) & 0xffff) == PANEL_W);
-        assert(flip_rd(b + FLIP_SSPP_SRC_XY) == 0);
-        for (unsigned n = 0; n < 2; ++n)
-            assert(flip_rd(FLIP_LM(n) + DIM_LM_STAGE(5) + DIM_STAGE_SRC_SEL) == 0xc040);
+        const uint32_t left = FLIP_MDP + flipPipe[0].base, right = FLIP_MDP + flipPipe[1].base;
+        /* The last sample at x=601.479 uses column 602, which also starts the right pipe. */
+        assert((flip_rd(left + FLIP_SSPP_SRC_SIZE) & 0xffff) == 603);
+        assert((flip_rd(left + FLIP_SSPP_SW_PIX_EXT_C0_REQ) & 0xffff) == 603);
+        assert((flip_rd(left + FLIP_QSEED3_OFFSET + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) & 0xffff) == 603);
+        assert((flip_rd(right + FLIP_SSPP_SRC_XY) & 0xffff) == 602);
+        assert((flip_rd(right + FLIP_SSPP_OUT_XY) & 0xffff) == 578);
     }
-    puts("  [PASS] odd-width direct and cropped surfaces stay on VIG0");
-}
-
-static void test_single_pipe(void)
-{
-    reset_all();
-    uint32_t lm0 = FLIP_LM(0) + DIM_LM_STAGE(5) + DIM_STAGE_SRC_SEL;
-    uint32_t lm1 = FLIP_LM(1) + DIM_LM_STAGE(5) + DIM_STAGE_SRC_SEL;
-    uint32_t fetch = FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE;
-    flip_wr(lm1, 0xc0c0);
-    assert(!flip_config_scale(DISPLAY_W, DISPLAY_H, 4864, FLIP_FOURCC_BGRA));
-    assert(flip_rd(lm0) == 0x4140 && flip_rd(fetch) == 0x30000 && !dpuScale.active);
-    flip_wr(lm1, 0x4140);
-    assert(flip_config_scale(DISPLAY_W, DISPLAY_H, 4864, FLIP_FOURCC_BGRA));
-    assert(fbd_take_pending_flush() == 0xc0 && fbd_take_pending_flush() == 0);
-    assert(flip_rd(lm0) == 0xc040 && flip_rd(lm1) == 0xc040 && flip_rd(fetch) == 0x10000);
-    assert(flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) == 0x10000);
-    assert(flip_dpu_scale_fallback());
-    assert(flip_rd(lm0) == 0x4140 && flip_rd(lm1) == 0x4140 && flip_rd(fetch) == 0x30000);
-    assert(fbd_take_pending_flush() == 0xc0);
-    puts("  [PASS] single VIG, dual mixer guard and split restore");
+    puts("  [PASS] direct and cropped surfaces provide both source taps at the split");
 }
 
 static void test_flips(void)
@@ -779,7 +758,7 @@ static void test_flips(void)
     assert(flip_rd(FLIP_MDP + flipPipe[1].base + FLIP_SSPP_SRC0_ADDR) == base);
     /* the surface's own geometry drives the scaler, and its pixels are what the loader reads */
     assert(dpuScale.active && dpuScale.src_w == DISPLAY_W && dpuScale.src_h == DISPLAY_H);
-    assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC_SIZE) == ((DISPLAY_H << 16) | DISPLAY_W));
+    assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_SRC_SIZE) == ((DISPLAY_H << 16) | 603u));
     assert(flip_rd(FLIP_MDP + flipPipe[0].base + FLIP_SSPP_YSTRIDE0) == a->info.bytesPerRow);
     /* the loader reads splash memory only: a still frame is copied there while something is on the USB port */
     unsigned waiting = 1;
@@ -943,8 +922,8 @@ static void test_island(void)
         assert(flip_rd(fbd.islandStage[i] + DIM_STAGE_OP) == 0x600u);
         assert(flip_rd(fbd.islandStage[i] + DIM_STAGE_CONST_ALPHA) == 0xffff0000u);
     }
-    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xd0000u);
-    assert((flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) & 0xf0000u) == 0xd0000u);
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xf0000u);
+    assert((flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) & 0xf0000u) == 0xf0000u);
     /* one bitmap for both pipes, each from its own column; and the fetch priorities of the pipes the loader set up */
     assert(flip_rd(left + FLIP_SSPP_SRC0_ADDR) == FBD_IOVA_ISLAND && flip_rd(right + FLIP_SSPP_SRC0_ADDR) == FBD_IOVA_ISLAND);
     assert(flip_rd(left + 0x74) == 0x112233u && flip_rd(right + 0x74) == 0x112233u);
@@ -955,10 +934,10 @@ static void test_island(void)
     assert(!fbd_island_masked());
     for (unsigned i = 0; i < 2; i++) {
         assert(flip_rd(FLIP_LM(i) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0xc0c0u);
-        assert(flip_rd(FLIP_LM(i) + DIM_LM_STAGE(5) + DIM_STAGE_SRC_SEL) == 0xc040u);
+        assert(flip_rd(FLIP_LM(i) + DIM_LM_STAGE(5) + DIM_STAGE_SRC_SEL) == 0x4140u);
     }
-    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x10000u);
-    assert(flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) == 0x10000u);
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30000u);
+    assert(flip_rd(FLIP_CTL(0) + FBD_CTL_PIPE_ACTIVE) == 0x30000u);
     printf("  [PASS] the island overlay's bitmap, pipes, mixer stages and taking it back\n");
 
     /* runtime reconfigure: disable -> left-only (vig2) -> right-only (vig3) -> factory dual-pipe */
@@ -966,7 +945,7 @@ static void test_island(void)
     assert(fbd.island);
     gFBIslandCfg.enabled = false;
     assert(fbd_island_reconfigure() && !fbd.island && !fbd_island_masked());
-    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x10000u);
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30000u);
 
     /* left-only strictly left of seam (panel x < 578) */
     gFBIslandCfg.enabled = true;
@@ -974,7 +953,7 @@ static void test_island(void)
     assert(fbd_island_reconfigure() && fbd.island);
     assert(fbd.islandX0 + fbd.islandW <= (int32_t)seam);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0xc0u << 8) | 0x42u));
-    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0x50000u); /* vig0,2 only */
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0x70000u); /* vig0,1,2 only */
     assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) != 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) == 0);
     assert(flip_rd(left + FLIP_SSPP_OP_MODE) == 0x80000000u);
 
@@ -983,7 +962,7 @@ static void test_island(void)
     assert(fbd_island_reconfigure() && fbd.island);
     assert(fbd.islandX0 >= (int32_t)seam);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0xc0u));
-    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0x90000u); /* vig0,3 only */
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xb0000u); /* vig0,1,3 only */
     assert(flip_rd(left + FLIP_SSPP_SRC_SIZE) == 0 && flip_rd(right + FLIP_SSPP_SRC_SIZE) != 0);
     assert(flip_rd(right + FLIP_SSPP_OP_MODE) == 0x80000000u); /* solo pipe on stage: SPLIT_ORDER clear */
 
@@ -992,7 +971,7 @@ static void test_island(void)
     assert(fbd_island_reconfigure() && fbd.island);
     assert(fbd.islandX0 == 397 && fbd.islandY0 == 42 && fbd.islandW == 362 && fbd.islandH == 103);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == ((0x43u << 8) | 0x42u));
-    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xd0000u);
+    assert((flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) & 0xf0000u) == 0xf0000u);
     assert(flip_rd(left + FLIP_SSPP_OP_MODE) == 0x80000000u);
     assert(flip_rd(right + FLIP_SSPP_OP_MODE) == 0x80000010u); /* dual-pipe right SSPP sets SPLIT_ORDER */
 
@@ -1107,13 +1086,12 @@ int main(void)
     test_bank_choice();
     test_mapping();
     test_split_input();
-    test_single_pipe();
     test_flips();
     test_fallbacks();
     test_island();
     test_island_refused();
     test_quiesce();
-    printf("fb_direct host tests: PASS (10/10)\n");
+    printf("fb_direct host tests: PASS (9/9)\n");
     return 0;
 }
 '''

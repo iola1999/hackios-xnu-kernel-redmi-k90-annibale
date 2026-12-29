@@ -1,8 +1,8 @@
 /*
  * Boot-arg fb_direct=1: the display controller scans the window server's surface where it lies. No
  * pixel of a frame is read or written by a processor: the surface's pages are given to the display
- * through a page table of its own (MiniFramebufferDisplaySmmu.inc), VIG0 scales it once for both
- * layer mixers (MiniFramebufferDpuScale.inc's QSEED3LITE programming,
+ * through a page table of its own (MiniFramebufferDisplaySmmu.inc), the two source pipes are pointed
+ * at it and scale it to the panel in hardware (MiniFramebufferDpuScale.inc's QSEED3LITE programming,
  * 1206x2622 -> 1156x2510), and the resting island is a third and fourth pipe blended over the picture
  * in the layer mixers instead of black pixels written into the frame.
  *
@@ -99,7 +99,6 @@ static struct {
 	bool            ctlBaseSaved;
 	uint32_t        baseFetchActive, basePipeActive;
 	uint32_t        islandFetchBits, hudFetchBits;
-	uint32_t        singleStage[2], primaryFlush;
 	uint32_t        islandGen;
 	/* the DMA0 performance overlay */
 	bool            hud, hudFailed, hudMapped;
@@ -426,12 +425,11 @@ static void
 fbd_ctl_apply_active_pipes(void)
 {
 	uint32_t bits = fbd.islandFetchBits | fbd.hudFetchBits | fbd.under.fetchBits;
-	uint32_t keep = fbd.singleStage[0] ? ~FBD_CTL_FETCH_BIT(1) : ~0u;
 
-	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, (fbd.baseFetchActive & keep) | bits);
+	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, fbd.baseFetchActive | bits);
 	/* (0 where the loader's DPU does not use it: the fetch bits alone then say which pipes run) */
 	if (fbd.basePipeActive != 0) {
-		flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, (fbd.basePipeActive & keep) | bits);
+		flip_wr(FLIP_CTL(flip.ctl) + FBD_CTL_PIPE_ACTIVE, fbd.basePipeActive | bits);
 	}
 }
 
@@ -754,60 +752,6 @@ fbd_submit(MiniIOSurface * s, uint32_t base, uint32_t swap_id)
 }
 
 #include "MiniFramebufferPlanes.inc"
-
-/* LM0 and LM1 crop the same full-width VIG0 output. The island and HUD keep their stages. */
-static bool
-fbd_primary_route(bool single)
-{
-	if (single) {
-		uint32_t stage[2] = {};
-		if ((flip_rd(FLIP_CTL(flip.ctl) + DIM_CTL_LAYER_ACTIVE) & 0xffu) != 3u) {
-			return false;
-		}
-		for (unsigned n = 0; n < 2; n++) {
-			for (unsigned i = 0; i < DIM_LM_STAGES; i++) {
-				uint32_t addr = FLIP_LM(n) + DIM_LM_STAGE(i);
-				if (flip_rd(addr + DIM_STAGE_SRC_SEL) == FBD_MAIN_SEL) {
-					if (stage[n] || fbd_is_overlay_stage(addr)) {
-						return false;
-					}
-					stage[n] = addr;
-				}
-			}
-			if (!stage[n]) {
-				return false;
-			}
-		}
-		fbd_ctl_save_base();
-		uint32_t both = FBD_CTL_FETCH_BIT(0) | FBD_CTL_FETCH_BIT(1);
-		if ((fbd.baseFetchActive & both) != both) {
-			return false;
-		}
-		memcpy(fbd.singleStage, stage, sizeof(stage));
-	}
-	for (unsigned n = 0; n < 2; n++) {
-		flip_wr(fbd.singleStage[n] + DIM_STAGE_SRC_SEL, single ? FBD_SINGLE_SEL : FBD_MAIN_SEL);
-		if (!single) {
-			fbd.singleStage[n] = 0;
-		}
-	}
-	fbd_ctl_apply_active_pipes();
-	fbd.primaryFlush = dimFlush[0] | dimFlush[1];
-	if (single) {
-		uint32_t fetch = flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE);
-		uint32_t l = flip_rd(fbd.singleStage[0] + DIM_STAGE_SRC_SEL);
-		uint32_t r = flip_rd(fbd.singleStage[1] + DIM_STAGE_SRC_SEL);
-		if ((fetch & (FBD_CTL_FETCH_BIT(0) | FBD_CTL_FETCH_BIT(1))) != FBD_CTL_FETCH_BIT(0) ||
-		    l != FBD_SINGLE_SEL || r != FBD_SINGLE_SEL) {
-			(void)fbd_primary_route(false);
-			return false;
-		}
-		if (!dpuScale.logged) {
-			IOLog("MiniIOMobileFramebuffer: primary VIG0 lm=%x/%x fetch=%x\n", l, r, fetch);
-		}
-	}
-	return true;
-}
 
 static bool
 fbd_flip(MiniIOSurface * s, int32_t sw, int32_t sh, uint32_t swap_id, uint64_t now)
