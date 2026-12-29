@@ -35,12 +35,13 @@ fbd_hud_active(void)
 	return fbd.hud;
 }
 
-/* Consumed once by flip_program() to latch a queued DMA0 HUD update in the same CTL_FLUSH. */
+/* Both the primary route and a queued HUD slot latch with the next surface. */
 static uint32_t
-fbd_hud_take_pending_flush(void)
+fbd_take_pending_flush(void)
 {
-	uint32_t flush = fbd.hudPendingFlush;
+	uint32_t flush = fbd.hudPendingFlush | fbd.primaryFlush;
 
+	fbd.primaryFlush = 0;
 	fbd.hudPendingFlush = 0;
 	return flush;
 }

@@ -1,12 +1,13 @@
 /*
  * Experimental SM8750 detached BGRA scanout. VIG2/3 take the lower rectangle,
- * VIG0/1 take the full premultiplied UI. Both mixers have the same source split.
+ * VIG0 supplies the full premultiplied UI to both mixers.
  * Linux dpu_12_0_sm8750.h, dpu_hw_ctl.c and dpu_hw_lm.c specify the pipes,
  * fetch and flush bits and v12 selectors. dpu_crtc.c specifies premultiplied blend.
  * All writes are under the presenter's fLock, before a single flip_program().
  */
 #define FBD_UNDER_FETCH (FBD_CTL_FETCH_BIT(2) | FBD_CTL_FETCH_BIT(3))
 #define FBD_UNDER_SEL   (FBD_SEL_VIG(2) | (FBD_SEL_VIG(3) << 8))
+#define FBD_SINGLE_SEL  (FBD_SEL_VIG(0) | 0xc000u)
 #define FBD_MAIN_SEL    (FBD_SEL_VIG(0) | (FBD_SEL_VIG(1) << 8))
 #define FBD_LM_OPAQUE   0x400u      /* loader's full constant foreground, inverse for background */
 
@@ -30,7 +31,8 @@ fbd_planes_available(void)
 			if (!dim_has_pipe(sel) || fbd_is_overlay_stage(stage)) {
 				continue;
 			}
-			if (picture || i == 0 || sel != FBD_MAIN_SEL || flip_rd(stage + DIM_STAGE_OP) != FBD_LM_OPAQUE ||
+			if (picture || i == 0 || sel != (dpuScale.active ? FBD_SINGLE_SEL : FBD_MAIN_SEL) ||
+			    flip_rd(stage + DIM_STAGE_OP) != FBD_LM_OPAQUE ||
 			    flip_rd(stage + DIM_STAGE_CONST_ALPHA) != FBD_BLEND_ALPHA_FULL) {
 				return false;
 			}
@@ -169,7 +171,7 @@ fbd_planes_show(MiniIOSurface * video, MiniIOSurface * ui, const int32_t * src, 
 	}
 	if (first || video->info.bytesPerRow != fbd.under.stride ||
 	    memcmp(fbd.under.src, src, sizeof(fbd.under.src)) || memcmp(fbd.under.dst, dst, sizeof(fbd.under.dst))) {
-		dpu_program_pair(2, &plan);
+		dpu_program_pipes(2, &plan);
 		memcpy(fbd.under.src, src, sizeof(fbd.under.src));
 		memcpy(fbd.under.dst, dst, sizeof(fbd.under.dst));
 		fbd.under.stride = video->info.bytesPerRow;

@@ -1,14 +1,8 @@
 /*
- * DPU 12.0 hardware scaling for single-layer full-screen swaps (boot-arg fb_dpu_scale=1, default 0).
- *
- * When enabled on SM8750 dual-VIG split scanout (vig0 + vig1 -> lm0 + lm1), the presenter copies
- * the raw 1206x2622 BGRA8888 or l10r (BGR10A2) surface into splash_region A/B buffers and programs
- * vig0/vig1 QSEED3LITE scalers (scaler_blk at +0xa00, mainline Linux dpu_12_0_sm8750.h /
- * dpu_hw_util.c / dpu_hw_sspp.c) to scale 603+603 -> 578+578 horizontally and 2622 -> 2510
- * vertically in hardware. Any multi-layer swap, partial-rect swap, unsupported format, quiesce, or
- * poweroff restores the exact boot 1:1 1156x2510 register snapshot.
- *
- * Included by MiniFramebufferFlip.inc (and directly by host unit tests with FB_DPU_SCALE_HOST_TEST).
+ * A single VIG0 scales the whole primary surface. Both mixers select that output, so
+ * the scaler never sees an artificial image edge in the middle of the panel. The
+ * loader's two 1:1 pipes are restored for software composition and loader handoff.
+ * Included by MiniFramebufferFlip.inc and the host MMIO fixture.
  */
 
 #ifndef FB_DPU_SCALE_HOST_TEST
@@ -67,6 +61,7 @@ dpu_scale_enabled(void)
 #define FLIP_QSEED3_OP_FILTER_BIL       (3u << 16)
 #define FLIP_QSEED3_OP_ALPHA_BIL        (1u << 29)
 #define FLIP_QSEED3_OP_BLEND_CFG        (1u << 31)
+#define FLIP_QSEED3_SCALE_BITS          (FLIP_QSEED3_OP_ENABLE | FLIP_QSEED3_OP_FILTER_BIL | FLIP_QSEED3_OP_BLEND_CFG)
 #define FLIP_QSEED3_PRELOAD_QSEED4      ((4u << 0) | (2u << 8) | (4u << 16) | (2u << 24))
 #define FLIP_DPU_SCALE_SLOT_BYTES       0x1000000u      /* 16 MiB per A/B slot inside 43 MiB splash_region */
 #define FLIP_FOURCC_BGRA                0x42475241u     /* 'BGRA' */
@@ -196,7 +191,7 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	bool is_l10r = fmt == FLIP_FOURCC_L10R;
 	uint32_t dst_w = dst_w0 + dst_w1;
 
-	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
+	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_h == 0) {
 		return false;
 	}
 	if (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
@@ -208,39 +203,37 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 
 	uint32_t step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
 	uint32_t step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
-	/* Align initial phase with mainline dpu_plane.c and Qualcomm sde_plane.c default bilinear
-	 * setup (init_phase = 0 on left/vertical). QSEED3_PHASE_INIT_* is signed 21-bit S5.15
-	 * (1.0 = 1 << 15); writing Q21 offsets directly shifts both pipes by +1.38 px on 1206->1156,
-	 * clamping vig0's right seam columns to 602 while vig1 skips column 603. */
-	int64_t seam_pos = (int64_t) dst_w0 * (int64_t) step_h;
-	uint32_t split_x;
-	uint32_t init_x1_s515;
+	uint32_t split_x = src_w, left_w = src_w, init_x1_s515 = 0;
+	/* Only a detached video plane uses two independently cropped source rectangles. */
+	if (dst_w1 != 0) {
+		int64_t seam_pos = (int64_t) dst_w0 * (int64_t) step_h;
 
-	if (((uint64_t) src_w * (uint64_t) dst_w0) % (uint64_t) dst_w == 0) {
-		split_x = (uint32_t) (((uint64_t) src_w * (uint64_t) dst_w0) / (uint64_t) dst_w);
-		init_x1_s515 = 0u;
-	} else {
-		split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
-		int64_t rem_q21 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
-		init_x1_s515 = (uint32_t) ((rem_q21 + (1LL << (FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT - 1u))) >>
-		    FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT);
-		if (init_x1_s515 >= (1u << FLIP_QSEED3_PHASE_INIT_SHIFT) && split_x + 1u < src_w) {
-			split_x++;
+		if (((uint64_t) src_w * (uint64_t) dst_w0) % (uint64_t) dst_w == 0) {
+			split_x = (uint32_t) (((uint64_t) src_w * (uint64_t) dst_w0) / (uint64_t) dst_w);
 			init_x1_s515 = 0u;
+		} else {
+			split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
+			int64_t rem_q21 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
+			init_x1_s515 = (uint32_t) ((rem_q21 + (1LL << (FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT - 1u))) >>
+			    FLIP_QSEED3_PHASE_INIT_Q21_RSHIFT);
+			if (init_x1_s515 >= (1u << FLIP_QSEED3_PHASE_INIT_SHIFT) && split_x + 1u < src_w) {
+				split_x++;
+				init_x1_s515 = 0u;
+			}
 		}
-	}
 
-	if (split_x == 0 || split_x >= src_w) {
-		return false;
-	}
+		if (split_x == 0 || split_x >= src_w) {
+			return false;
+		}
 
-	/* Bilinear sampling at the last left output (x = dst_w0 - 1) needs ceil((dst_w0 - 1) * step_h).
-	 * Share split_x only when that tap reaches split_x (e.g. odd source width 1205 -> split 602). */
-	int64_t last_left = (int64_t) (dst_w0 - 1u) * (int64_t) step_h;
-	uint32_t last_tap = (uint32_t) ((last_left + FLIP_QSEED3_PHASE_UNIT - 1) >> FLIP_QSEED3_PHASE_SHIFT);
-	uint32_t left_w = split_x + (last_tap >= split_x ? (last_tap - split_x + 1u) : 0u);
-	if (left_w > src_w) {
-		left_w = src_w;
+		/* Bilinear sampling at the last left output (x = dst_w0 - 1) needs ceil((dst_w0 - 1) * step_h).
+		 * Share split_x only when that tap reaches split_x (e.g. odd source width 1205 -> split 602). */
+		int64_t last_left = (int64_t) (dst_w0 - 1u) * (int64_t) step_h;
+		uint32_t last_tap = (uint32_t) ((last_left + FLIP_QSEED3_PHASE_UNIT - 1) >> FLIP_QSEED3_PHASE_SHIFT);
+		left_w = split_x + (last_tap >= split_x ? (last_tap - split_x + 1u) : 0u);
+		if (left_w > src_w) {
+			left_w = src_w;
+		}
 	}
 	out->src_x[0] = 0;
 	out->src_w[0] = left_w;
@@ -267,7 +260,7 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	out->qseed_op_mode = FLIP_QSEED3_OP_ALPHA_EN | FLIP_QSEED3_OP_ALPHA_BIL |
 	    (is_l10r ? 0u : FLIP_QSEED3_OP_8BIT);
 	if (out->scale_enable) {
-		out->qseed_op_mode |= FLIP_QSEED3_OP_ENABLE | FLIP_QSEED3_OP_FILTER_BIL | FLIP_QSEED3_OP_BLEND_CFG;
+		out->qseed_op_mode |= FLIP_QSEED3_SCALE_BITS;
 	}
 	return true;
 }
@@ -303,9 +296,9 @@ dpu_scale_init(void)
 }
 
 static void
-dpu_program_pair(unsigned first, const struct dpu_scale_plan_t * plan)
+dpu_program_pipes(unsigned first, const struct dpu_scale_plan_t * plan)
 {
-	for (unsigned p = 0; p < 2; p++) {
+	for (unsigned p = 0; p < 2 && plan->dst_w[p]; p++) {
 		uint32_t b = FLIP_MDP + flipPipe[first + p].base;
 		uint32_t q = b + FLIP_QSEED3_OFFSET;
 		uint32_t src_sz = (plan->src_h << 16) | plan->src_w[p];
@@ -346,10 +339,13 @@ dpu_program_pair(unsigned first, const struct dpu_scale_plan_t * plan)
 	}
 }
 
+static bool fbd_primary_route(bool single);
+
 static bool
 flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 {
 	struct dpu_scale_plan_t plan;
+	uint32_t width = dpuScale.dst_w[0] + dpuScale.dst_w[1];
 
 	if (!dpu_scale_enabled() || !flip.ready || !dpuScale.capable) {
 		return false;
@@ -361,12 +357,15 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 	    dpuScale.stride == stride && dpuScale.fmt == fmt) {
 		return true;
 	}
-	if (!dpu_scale_plan(src_w, src_h, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
-	    stride, fmt, dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern,
+	if (!dpu_scale_plan(src_w, src_h, width, 0, dpuScale.dst_h, stride, fmt,
+	    dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern,
 	    dpuScale.boot[0].op_mode, dpuScale.boot[1].op_mode, &plan)) {
 		return false;
 	}
-	dpu_program_pair(0, &plan);
+	if (!dpuScale.active && !fbd_primary_route(true)) {
+		return false;
+	}
+	dpu_program_pipes(0, &plan);
 	dpuScale.active = true;
 	dpuScale.src_w = src_w;
 	dpuScale.src_h = src_h;
@@ -375,12 +374,11 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 #ifndef FB_DPU_SCALE_HOST_TEST
 	if (!dpuScale.logged) {
 		dpuScale.logged = true;
-		IOLog("MiniIOMobileFramebuffer: flip: DPU scale active (%ux%u -> %u+%ux%u, "
-		    "vig0 w=%u op=%08x init=%#x/%#x, vig1 x=%u w=%u op=%08x init=%#x/%#x, step=%#x/%#x)\n",
-		    src_w, src_h, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
-		    plan.src_w[0], plan.op_mode[0], plan.init_phase_x[0], plan.init_phase_y,
-		    plan.src_x[1], plan.src_w[1], plan.op_mode[1], plan.init_phase_x[1], plan.init_phase_y,
-		    plan.phase_step_h, plan.phase_step_v);
+		uint32_t b = FLIP_MDP + flipPipe[0].base;
+		IOLog("MiniIOMobileFramebuffer: flip: DPU scale active (VIG0 %ux%u -> %ux%u, src=%08x dst=%08x step=%x/%x)\n",
+		    src_w, src_h, width, dpuScale.dst_h, flip_rd(b + FLIP_SSPP_SRC_SIZE), flip_rd(b + FLIP_SSPP_OUT_SIZE),
+		    flip_rd(b + FLIP_QSEED3_OFFSET + FLIP_QSEED3_PHASE_STEP_Y_H),
+		    flip_rd(b + FLIP_QSEED3_OFFSET + FLIP_QSEED3_PHASE_STEP_Y_V));
 	}
 #endif
 	return true;
@@ -392,6 +390,7 @@ flip_restore_boot_scale(void)
 	if (!dpuScale.active) {
 		return;
 	}
+	(void)fbd_primary_route(false);
 	dpu_pipe_restore(0, &dpuScale.boot[0]);
 	dpu_pipe_restore(1, &dpuScale.boot[1]);
 	dpuScale.active = false;

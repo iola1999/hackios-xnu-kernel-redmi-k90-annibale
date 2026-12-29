@@ -3,8 +3,8 @@
 
 Compiles MiniFramebufferDpuScale.inc directly against a mock MMIO register space and verifies:
   1. fb_dpu_scale=0 default leaves all registers untouched and rejects scaling.
-  2. 1206x2622 -> 1156x2510 (BGRA8888): dual-VIG split (603+603 -> 578+578), QSEED3LITE
-     phase_step_h/v, seam horizontal init_phase continuity, preload, op_mode (8-bit BIT(14)),
+  2. 1206x2622 -> 1156x2510 (BGRA8888): full-width VIG0, QSEED3LITE
+     phase_step_h/v, zero initial phase, preload, op_mode (8-bit BIT(14)),
      SW_PIX_EXT_*_REQ_PIXELS, and fast-path 0-MMIO-write repeat frame.
   3. 1206x2622 -> 1156x2510 (l10r BGR10A2): SSPP_SRC_FORMAT DX bit (0x000277ff),
      QSEED3_OP_MODE 10-bit (BIT(14) cleared), unpack_pattern preserved.
@@ -98,6 +98,9 @@ static void loader_set_scanout_pa(uint64_t pa) {
 
 #include "MiniFramebufferDpuScale.inc"
 
+/* Mixer routing is exercised with the full display model in test-fb-direct.py. */
+static bool fbd_primary_route(bool single) { (void)single; return true; }
+
 static void seed_k90_boot_regs(void) {
     memset(gMmio, 0, sizeof(gMmio));
     gWriteCount = 0;
@@ -166,22 +169,19 @@ static void test_bgra_and_l10r_programming(void) {
     uint32_t expected_step_h = (uint32_t)(((uint64_t)1206 << 21) / 1156); /* 2187859 */
     uint32_t expected_step_v = (uint32_t)(((uint64_t)2622 << 21) / 2510); /* 2190730 */
 
-    /* Verify vig0 (left 603 -> 578) and vig1 (right 603 -> 578):
-     * 1206 -> 603+603 matches mainline dpu_plane.c / Qualcomm sde_plane.c with init_phase=0
-     * on both pipes, and vig1 sets SSPP_OP_MODE BIT(4) (MDSS_MDP_OP_SPLIT_ORDER). */
-    for (unsigned p = 0; p < 2; p++) {
-        uint32_t b = FLIP_MDP + flipPipe[p].base;
+    {
+        uint32_t b = FLIP_MDP + flipPipe[0].base;
         uint32_t q = b + FLIP_QSEED3_OFFSET;
-        uint32_t exp_src_sz = (2622u << 16) | 603u;
-        uint32_t exp_dst_sz = (2510u << 16) | 578u;
+        uint32_t exp_src_sz = (2622u << 16) | 1206u;
+        uint32_t exp_dst_sz = (2510u << 16) | 1156u;
         assert(flip_rd(b + FLIP_SSPP_SRC_SIZE) == exp_src_sz);
-        assert(flip_rd(b + FLIP_SSPP_SRC_XY) == (p == 0 ? 0u : 603u));
+        assert(flip_rd(b + FLIP_SSPP_SRC_XY) == 0u);
         assert(flip_rd(b + FLIP_SSPP_OUT_SIZE) == exp_dst_sz);
-        assert(flip_rd(b + FLIP_SSPP_OUT_XY) == (p == 0 ? 0u : 578u));
+        assert(flip_rd(b + FLIP_SSPP_OUT_XY) == 0u);
         assert(flip_rd(b + FLIP_SSPP_YSTRIDE0) == stride);
         assert(flip_rd(b + FLIP_SSPP_SRC_FORMAT) == 0x000237ffu);
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
-        assert(flip_rd(b + FLIP_SSPP_OP_MODE) == (p == 0 ? 0x80000000u : 0x80000010u));
+        assert(flip_rd(b + FLIP_SSPP_OP_MODE) == 0x80000000u);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) == exp_src_sz);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ) == exp_src_sz);
         assert(flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ) == exp_src_sz);
@@ -197,12 +197,8 @@ static void test_bgra_and_l10r_programming(void) {
         assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0034401u);
     }
 
-    /* Verify seam step continuity across x=577 -> x=578 within 1/1024 pixel and zero right-edge clamp */
-    int64_t left_last = 577LL * (int64_t)expected_step_h;
-    int64_t right_first = 603LL << 21;
-    int64_t seam_delta = right_first - left_last - (int64_t)expected_step_h;
-    assert(seam_delta >= -2048 && seam_delta <= 2048);
-    assert(((left_last + (1LL << 21) - 1) >> 21) == 602);
+    unsigned right = (FLIP_MDP + flipPipe[1].base) / 4u;
+    assert(memcmp(gMmio + right, boot_snapshot + right, 0x1000) == 0);
 
     /* 2) Repeat identical config must be a 0-MMIO-write no-op */
     assert(flip_config_scale(1206, 2622, stride, FLIP_FOURCC_BGRA));
@@ -211,8 +207,8 @@ static void test_bgra_and_l10r_programming(void) {
     /* 3) Switch to l10r (BGR10A2): DX bit set in SRC_FORMAT, 8-bit BIT(14) cleared in QSEED3_OP_MODE */
     assert(flip_config_scale(1206, 2622, stride, FLIP_FOURCC_L10R));
     assert(gWriteCount > writes_first);
-    for (unsigned p = 0; p < 2; p++) {
-        uint32_t b = FLIP_MDP + flipPipe[p].base;
+    {
+        uint32_t b = FLIP_MDP + flipPipe[0].base;
         uint32_t q = b + FLIP_QSEED3_OFFSET;
         assert(flip_rd(b + FLIP_SSPP_SRC_FORMAT) == 0x000277ffu);
         assert(flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) == 0x03020001u);
@@ -223,7 +219,7 @@ static void test_bgra_and_l10r_programming(void) {
     flip_restore_boot_scale();
     assert(!dpuScale.active);
     assert(memcmp(boot_snapshot, gMmio, sizeof(boot_snapshot)) == 0);
-    printf("  [PASS] BGRA + l10r QSEED3LITE programming, seam continuity, cache hit, boot restore\n");
+    printf("  [PASS] BGRA + l10r QSEED3LITE programming, single VIG, cache hit, boot restore\n");
 }
 
 static void test_guards_and_quiesce(void) {
@@ -407,12 +403,7 @@ static void test_center_sampling(void) {
             }
         }
     }
-    /* Regression proof for #78: writing Q21 (45353) into S5.15 shifted vig0 x=576..577 past col 602 */
-    uint64_t step_1206 = (1206ull << 21) / 1156ull;
-    uint64_t legacy_q21_init = (step_1206 - unit) / 2ull; /* 45353 */
-    uint64_t legacy_s515_pos_577 = (legacy_q21_init << 6) + 577ull * step_1206;
-    assert((legacy_s515_pos_577 >> 21) == 603); /* exceeded vig0 src_w=603 (max index 602) */
-    puts("  [PASS] dual-pipe S5.15 phase continuity, split order, and tap bounds across even/odd widths");
+    puts("  [PASS] detached video split sampling across odd and even widths");
 }
 
 int main(void) {

@@ -381,7 +381,7 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(uint32_t t
 }
 
 static uint64_t fbd_scanout_base(uint64_t splash);
-static uint32_t fbd_hud_take_pending_flush(void);
+static uint32_t fbd_take_pending_flush(void);
 
 static void flip_program(int which)
 {
@@ -391,8 +391,8 @@ static void flip_program(int which)
             flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t)(base + flip.offset[p]));
         }
     }
-    uint32_t hud_flush = fbd_hud_take_pending_flush();
-    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | hud_flush);
+    uint32_t extra_flush = fbd_take_pending_flush();
+    flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush | extra_flush);
     if (flip.needStart) {
         flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
     }
@@ -619,14 +619,14 @@ static void test_stage_update_orientations_and_island_coexistence(void)
     assert(fbd_island_reconfigure() && !fbd.island && fbd.hud);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0xc0c0u);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(7) + DIM_STAGE_SRC_SEL) == 0xc000u);
-    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x30001u); /* vig0,1 + dma0 */
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0x10001u); /* vig0 + dma0 */
 
     gFBIslandCfg.enabled = true;
     gFBIslandCfg.gen++;
     assert(fbd_island_reconfigure() && fbd.island && fbd.hud);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0x4342u);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(7) + DIM_STAGE_SRC_SEL) == 0xc000u);
-    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0xf0001u);
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0xd0001u);
 
     /* 6. Unstage HUD -> Island stays completely intact! */
     fbd_hud_unstage(true);
@@ -634,7 +634,7 @@ static void test_stage_update_orientations_and_island_coexistence(void)
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(7) + DIM_STAGE_SRC_SEL) == 0xc0c0u);
     assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0x4342u);
     assert(flip_rd(dma0 + FLIP_SSPP_SRC_SIZE) == 0u && flip_rd(dma0 + FLIP_SSPP_SRC0_ADDR) == 0u);
-    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0xf0000u);
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == 0xd0000u);
 
     /* 7. Boot with Island OFF -> HUD still takes stage 7 -> Island turns ON later on stage 6! */
     reset_all(false);
