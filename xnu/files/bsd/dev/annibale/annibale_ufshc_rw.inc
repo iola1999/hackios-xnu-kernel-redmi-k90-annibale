@@ -382,8 +382,6 @@ hc_whitelist_selftest(void)
 	return right;
 }
 
-#define UCD_PRDT_ENTRIES    64u
-
 struct ufshc_sg {
 	uint64_t pa;
 	uint32_t len;
@@ -422,7 +420,7 @@ hc_place_sg(struct hc_slot *s, const struct hc_cmd *c, const struct ufshc_sg *sg
 		prd[2] = 0;
 		prd[3] = len - 1;
 	}
-	for (uint32_t i = nsegs; i < UCD_PRDT_ENTRIES; i++) {
+	for (uint32_t i = nsegs; i < UFSHC_PRDT_ENTRIES; i++) {
 		volatile uint32_t *prd = s->ucd + (UCD_PRDT + 16 * i) / 4;
 		prd[0] = 0;
 		prd[1] = 0;
@@ -453,12 +451,12 @@ hc_place_sg(struct hc_slot *s, const struct hc_cmd *c, const struct ufshc_sg *sg
 static int
 hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 {
-	struct ufshc_sg sg[UCD_PRDT_ENTRIES];
+	struct ufshc_sg sg[UFSHC_PRDT_ENTRIES];
 	uint32_t n = 0;
 
-	for (uint32_t at = 0; at < bytes && n < UCD_PRDT_ENTRIES; at += PRD_MAX, n++) {
+	for (uint32_t at = 0; at < bytes && n < UFSHC_PRDT_ENTRIES; at += UFSHC_PRD_MAX, n++) {
 		sg[n].pa = s->data_pa + at;
-		sg[n].len = (bytes - at < PRD_MAX) ? (bytes - at) : PRD_MAX;
+		sg[n].len = (bytes - at < UFSHC_PRD_MAX) ? (bytes - at) : UFSHC_PRD_MAX;
 	}
 	return hc_place_sg(s, c, sg, n, bytes);
 }
@@ -502,7 +500,7 @@ ufs_build_sg(buf_t bp, struct ufshc_sg *sg, uint32_t max_segs, uint32_t *out_seg
 			uint64_t pa = ((uint64_t)pp << PAGE_SHIFT) + page_off;
 
 			if (nsegs > 0 && sg[nsegs - 1].pa + sg[nsegs - 1].len == pa &&
-			    sg[nsegs - 1].len + chunk <= PRD_MAX) {
+			    sg[nsegs - 1].len + chunk <= UFSHC_PRD_MAX) {
 				sg[nsegs - 1].len += chunk;
 			} else {
 				if (nsegs >= max_segs) {
@@ -541,7 +539,7 @@ ufs_build_sg(buf_t bp, struct ufshc_sg *sg, uint32_t max_segs, uint32_t *out_seg
 			}
 
 			if (nsegs > 0 && sg[nsegs - 1].pa + sg[nsegs - 1].len == pa &&
-			    sg[nsegs - 1].len + chunk <= PRD_MAX) {
+			    sg[nsegs - 1].len + chunk <= UFSHC_PRD_MAX) {
 				sg[nsegs - 1].len += chunk;
 			} else {
 				if (nsegs >= max_segs) {
@@ -1002,7 +1000,7 @@ ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write)
 {
 	struct hc_slot *s;
 	struct hc_cmd c;
-	struct ufshc_sg sg[UCD_PRDT_ENTRIES];
+	struct ufshc_sg sg[UFSHC_PRDT_ENTRIES];
 	uint32_t nsegs = 0;
 	uint32_t count = buf_count(bp);
 	uint64_t first_lba = lun_offset / BLOCK;
@@ -1024,7 +1022,7 @@ ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write)
 		}
 	}
 
-	err = ufs_build_sg(bp, sg, UCD_PRDT_ENTRIES, &nsegs);
+	err = ufs_build_sg(bp, sg, UFSHC_PRDT_ENTRIES, &nsegs);
 	if (err != 0) {
 		return err;
 	}

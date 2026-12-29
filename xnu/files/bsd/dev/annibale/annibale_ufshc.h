@@ -8,6 +8,10 @@
 #include <stdint.h>
 #include <sys/buf.h>
 
+/* The transfer descriptor limits also bound the segment sizes reported to VFS. */
+#define UFSHC_PRD_MAX         (256u << 10)
+#define UFSHC_PRDT_ENTRIES    64u
+
 /* what the loader's page says about it (struct loader_block's native sections) */
 struct ufshc_loader {
 	uint64_t hc_pa;                         /* the controller's registers; 0: not offered */
@@ -22,6 +26,7 @@ struct ufshc_loader {
 
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
 bool ufshc_available(void);
+uint32_t ufshc_queue_depth(void);
 void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
