@@ -105,10 +105,13 @@ pmic_glink_hv_fallback_if_active(void)
 	uint32_t gen = pmic_glink_state.glink_gen;
 	uint32_t sgen = pmic_glink_state.supply_gen;
 	if (need_rev) {
+		if (!pmic_glink_state.hv.revert_pending) {
+			pmic_glink_state.hv.last_reason = (uint8_t)CHARGER_HV_REASON_INELIGIBLE;
+		}
 		pmic_glink_state.hv.revert_pending = true;
 		pmic_glink_state.hv.confirmed_mv = 0u;
-		pmic_glink_state.hv.last_reason = (uint8_t)CHARGER_HV_REASON_INELIGIBLE;
 	}
+	uint8_t reason = pmic_glink_state.hv.last_reason;
 	lck_mtx_unlock(&pmic_glink_lock);
 	if (!need_rev) {
 		return;
@@ -128,6 +131,8 @@ pmic_glink_hv_fallback_if_active(void)
 		}
 	}
 	lck_mtx_unlock(&pmic_glink_lock);
+	printf("battery: stage3a fixed PD fallback 5000 mV %s (reason %u)\n",
+	    st == MCA_TXN_OK ? "acked" : "retry-pending", (unsigned)reason);
 }
 
 /*
@@ -161,7 +166,8 @@ pmic_glink_hv_step(bool external, bool otg_sourcing, int32_t temp_hundredths,
 	tx_ready = pmic_glink_state.tx_fn != NULL;
 	in.opt_in_enabled = chg_hv_enabled;
 	in.external = external;
-	in.otg_sourcing = otg_sourcing;
+	in.otg_sourcing = otg_sourcing || mca_otg_sourcing_locked(mach_absolute_time());
+	fault_mask |= pmic_glink_state.fault_mask;
 	in.adc5_active = pmic_glink_state.diag_adc5_active;
 	in.antiburn_active = pmic_glink_state.diag_ab_active;
 	in.antiburn_hv_allowed = pmic_glink_state.diag_ab_hv_allowed;
@@ -199,6 +205,7 @@ pmic_glink_hv_step(bool external, bool otg_sourcing, int32_t temp_hundredths,
 			return false;
 		}
 		enum mca_txn_status st = pmic_glink_mca_write_u32(MCA_PROP_FIXED_PD_VOLT, wire_mv);
+		bool revert = false;
 		lck_mtx_lock(&pmic_glink_lock);
 		if (pmic_glink_state.glink_gen == gen && pmic_glink_state.supply_gen == sgen) {
 			if (st == MCA_TXN_OK) {
@@ -206,15 +213,26 @@ pmic_glink_hv_step(bool external, bool otg_sourcing, int32_t temp_hundredths,
 				pmic_glink_state.hv.confirmed_mv = 0u;
 				pmic_glink_state.hv.req_ms = now_ms;
 				pmic_glink_state.hv_req_ok++;
+				revert = !mca_hv_request_safe_locked();
 			} else {
 				pmic_glink_state.hv_req_err++;
-				if (st == MCA_TXN_DSP_ERR) {
+				if (st == MCA_TXN_TIMEOUT) {
+					/* The DSP may have changed VBUS before its ACK was lost. */
+					pmic_glink_state.hv.session_blocked = true;
+					pmic_glink_state.hv.revert_pending = true;
+					pmic_glink_state.hv.last_reason = (uint8_t)CHARGER_HV_REASON_TIMEOUT;
+					revert = true;
+				} else if (st == MCA_TXN_DSP_ERR) {
 					pmic_glink_state.hv.session_blocked = true;
 					pmic_glink_state.hv.last_reason = (uint8_t)CHARGER_HV_REASON_BLOCKED;
 				}
 			}
 		}
 		lck_mtx_unlock(&pmic_glink_lock);
+		if (revert) {
+			pmic_glink_hv_fallback_if_active();
+			return true;
+		}
 		if (st == MCA_TXN_OK) {
 			printf("battery: stage3a fixed PD 9000 mV requested (slot %u, ICL cap %u mA)\n",
 			    (unsigned)in.eval9v.pdo_slot, (unsigned)in.eval9v.target_icl_ma);
@@ -225,23 +243,7 @@ pmic_glink_hv_step(bool external, bool otg_sourcing, int32_t temp_hundredths,
 	}
 
 	if (dec.action == CHARGER_HV_ACT_REVERT_5V) {
-		enum mca_txn_status st = pmic_glink_mca_write_u32(MCA_PROP_FIXED_PD_VOLT,
-		    CHARGER_HV_TARGET_5V_MV);
-		lck_mtx_lock(&pmic_glink_lock);
-		if (pmic_glink_state.glink_gen == gen && pmic_glink_state.supply_gen == sgen) {
-			if (st == MCA_TXN_OK) {
-				pmic_glink_state.hv.requested_mv = CHARGER_HV_TARGET_5V_MV;
-				pmic_glink_state.hv.confirmed_mv = 0u;
-				pmic_glink_state.hv.revert_pending = false;
-				pmic_glink_state.hv_rev_ok++;
-			} else {
-				pmic_glink_state.hv.revert_pending = true;
-				pmic_glink_state.hv_rev_err++;
-			}
-		}
-		lck_mtx_unlock(&pmic_glink_lock);
-		printf("battery: stage3a fixed PD fallback 5000 mV %s (reason %u)\n",
-		    st == MCA_TXN_OK ? "acked" : "retry-pending", (unsigned)dec.reason);
+		pmic_glink_hv_fallback_if_active();
 		return true;
 	}
 

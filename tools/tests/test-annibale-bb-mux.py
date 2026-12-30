@@ -821,12 +821,12 @@ int main(int argc, char **argv) {
         assert(n == 1 && got[0].cid == second_sub.cid && got[0].channel == second_sub.channel && got[0].message == 0x24);
         assert(status().find("nas2_reg=1 nas2_radio=12") != std::string::npos);
         assert(lines("NAS serving system sub 1: registration 1, CS 1, PS 1, radio 12") == 1);
-        /* sub 1 usage port sends Bind Subscription (0x45 sub=1) first, then Set System Selection Preference (0x33 usage=2) */
+        const auto &tx = sent[sends_before_sub1_srv];
+        assert(sends == sends_before_sub1_srv + 1 && bbq_rd16(tx.data + 3) == 0x45 && tx.data[BBQ_SDU_HDR + 3] == 1);
+        tx.port->receive(tx.port->context, 0, 41, f, modem_sdu(f, BBQ_RESPONSE, BB_USAGE_TXN_BIND, 0x45));
+        annibale_bb_poll();
         assert(sends == sends_before_sub1_srv + 2);
-        assert(bbq_rd16(sent[sends_before_sub1_srv].data + 3) == 0x45 &&
-               sent[sends_before_sub1_srv].data[BBQ_SDU_HDR + 3] == 1);
-        assert(bbq_rd16(sent[sends_before_sub1_srv + 1].data + 3) == 0x33 &&
-               sent[sends_before_sub1_srv + 1].port == sent[sends_before_sub1_srv].port);
+        assert(bbq_rd16(sent[sends - 1].data + 3) == 0x33 && sent[sends - 1].port == tx.port);
     }
     bb_usage_arg = 0;
 
@@ -1114,7 +1114,7 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "\t\tif (pending != NULL && (error != 0 || !live)) {", "\t\tif (pending != NULL && !live) {"),
     ("AnnibaleBaseband.cpp", "\tif (v[0] != 1u) {\n\t\tsv.usage_sent = false;", "\tif (v[0] != 1u) {\n\t\t;"),
     ("AnnibaleBaseband.cpp", "\t\tbb_usage[sub].close = true;\n", "\n"),
-    ("AnnibaleBaseband.cpp", "if (sub != 0 && !bb_usage_bound[sub]) {", "if (false && !bb_usage_bound[sub]) {"),
+    ("AnnibaleBaseband.cpp", "bool bind = sub != 0 && !u.bound;", "bool bind = false;"),
     ("AnnibaleBaseband.cpp", "message != 0x55u && message != 0x58u", "message != 0x58u"),
     ("AnnibaleBaseband.cpp", "\t\tif (v[0] < BBQ_NAS_SUBS) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),

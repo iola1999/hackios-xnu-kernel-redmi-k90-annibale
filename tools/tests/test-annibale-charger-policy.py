@@ -728,6 +728,7 @@ static void test_power_hud_getter(void) {
 static uint32_t g_hv_writes;
 static uint32_t g_hv_last_mv;
 static uint32_t g_hv_tx_result;
+static bool g_hv_role_change, g_hv_lose_ack;
 
 static int mock_hv_tx(const void *data, uint32_t len) {
     assert(len == sizeof(struct pmic_mca_request));
@@ -742,9 +743,14 @@ static int mock_hv_tx(const void *data, uint32_t len) {
     if (req->opcode == BATTMGR_OP_CHG_CTRL && req->property == MCA_PROP_FIXED_PD_VOLT) {
         g_hv_writes++;
         g_hv_last_mv = charger_read_le32(req->data);
+        if (g_hv_lose_ack && g_hv_last_mv == 9000) return 0;
         resp.result = g_hv_tx_result;
     }
     annibale_pmic_glink_rx(&resp, sizeof(resp));
+    if (g_hv_role_change && g_hv_last_mv == 9000) {
+        uint32_t msg[] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, MCA_NOTIFY_ENABLE_BOOST, 1 };
+        annibale_pmic_glink_rx(msg, sizeof(msg));
+    }
     return 0;
 }
 
@@ -861,6 +867,22 @@ static void test_stage3a_hv_fixed_9v(void) {
     assert(pmic_glink_hv_precheck_icl_cap(2500, XM_PD, &tbl, 0, false, false, true, 5050000, &pre_cap));
     assert(pre_cap == 1200);
     fake_now = 30000ULL * NSEC_PER_MSEC;
+    pmic_glink_state.target = pmic_glink_state.applied;
+    pmic_glink_state.target_valid = true;
+    pmic_glink_state.pdos = tbl;
+    pmic_glink_state.mca[MCA_PDOS] = (struct mca_answer){ .valid = true, .at = fake_now,
+        .gen = pmic_glink_state.glink_gen };
+    pmic_glink_state.mca[MCA_USB_REAL_TYPE] = (struct mca_answer){ .valid = true, .value = XM_PD,
+        .at = fake_now, .gen = pmic_glink_state.glink_gen };
+    pmic_glink_state.mca[MCA_VBUS] = (struct mca_answer){ .valid = true, .value = 5050000,
+        .at = fake_now - MCA_RECENT_NS - 1, .gen = pmic_glink_state.glink_gen };
+    assert(pmic_glink_mca_write_u32(MCA_PROP_FIXED_PD_VOLT, 9000u) == MCA_TXN_BLOCKED && !g_hv_writes);
+    pmic_glink_state.mca[MCA_VBUS].at = fake_now;
+    assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, false, 0, true, false, 0));
+    assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 9900000, true, false, 0));
+    pmic_glink_state.stop_unconfirmed = true;
+    assert(pmic_glink_mca_write_u32(MCA_PROP_FIXED_PD_VOLT, 9000u) == MCA_TXN_BLOCKED && !g_hv_writes);
+    pmic_glink_state.stop_unconfirmed = false;
     assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
     assert(g_hv_writes == 1 && g_hv_last_mv == 9000 && pmic_glink_state.hv.requested_mv == 9000);
     assert(pmic_glink_state.hv_req_ok == 1);
@@ -875,11 +897,13 @@ static void test_stage3a_hv_fixed_9v(void) {
     assert(strstr(sreq.text, "hv en=1 req=9000 conf=9000 rev=0 blk=0") != NULL);
 
     /* Gauge failure fallback immediately sends 5000 mV over 0x21018. */
+    pmic_glink_state.applied_set = false;
     pmic_glink_hv_fallback_if_active();
     assert(g_hv_writes == 2 && g_hv_last_mv == 5000 && pmic_glink_state.hv.requested_mv == 5000);
     assert(pmic_glink_state.hv.confirmed_mv == 0 && !pmic_glink_state.hv.revert_pending);
 
     /* DSP error on 9000 mV request latches session_blocked so it never spams. */
+    pmic_glink_state.applied_set = true;
     g_hv_tx_result = 0x100u;
     fake_now += NSEC_PER_SEC;
     assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
@@ -887,8 +911,175 @@ static void test_stage3a_hv_fixed_9v(void) {
     assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
     assert(g_hv_writes == 3);
 
-    chg_hv_enabled = false;
     g_hv_tx_result = 0;
+    charger_hv_state_reset(&pmic_glink_state.hv);
+    g_hv_lose_ack = true;
+    assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(g_hv_writes == 5 && g_hv_last_mv == 5000 && pmic_glink_state.hv.session_blocked);
+    assert(!pmic_glink_state.hv.revert_pending && pmic_glink_state.hv.last_reason == CHARGER_HV_REASON_TIMEOUT);
+    g_hv_lose_ack = false;
+    assert(!pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(g_hv_writes == 5);
+
+    charger_hv_state_reset(&pmic_glink_state.hv);
+    pmic_glink_state.hv.requested_mv = pmic_glink_state.hv.confirmed_mv = 9000;
+    pmic_glink_state.applied_set = false;
+    assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 9050000, true, false, 0));
+    assert(g_hv_writes == 6 && g_hv_last_mv == 5000 && pmic_glink_state.hv.confirmed_mv == 0);
+    pmic_glink_state.applied_set = true;
+    g_hv_role_change = true;
+    assert(pmic_glink_hv_step(true, false, 2500, true, XM_PD, &tbl, true, 5050000, true, false, 0));
+    assert(mca_otg_sourcing() && g_hv_writes == 8 && g_hv_last_mv == 5000);
+    assert(pmic_glink_state.hv.requested_mv == 5000 && !pmic_glink_state.hv.revert_pending);
+    assert(pmic_glink_mca_write_u32(MCA_PROP_FIXED_PD_VOLT, 9000u) == MCA_TXN_BLOCKED && g_hv_writes == 8);
+    g_hv_role_change = false;
+    chg_hv_enabled = false;
+}
+
+static uint32_t fault_after, fault_id;
+static bool notified, refuse_stop;
+static unsigned enabled_after, stopped_after, suspended_after;
+
+static int notify_after_ack(const void *data, uint32_t len) {
+    const struct pmic_mca_request *req = data;
+    assert(!pmic_glink_lock);
+    if (req->opcode != BATTMGR_OP_CHG_CTRL) return mock_tx(data, len);
+    bool enable = req->property == MCA_PROP_CHG_ENABLE && req->data[0] == 1;
+    if (notified) {
+        enabled_after += enable;
+        suspended_after += req->property == MCA_PROP_INPUT_SUSPEND && req->data[0] == 1;
+        if (req->property == MCA_PROP_CHG_ENABLE && req->data[0] == 0) {
+            stopped_after++;
+            if (refuse_stop) return -1;
+        }
+    }
+    int rc = mock_tx(data, len);
+    if (!notified && req->property == fault_after && (fault_after != MCA_PROP_CHG_ENABLE || enable)) {
+        notified = true;
+        if (fault_id == MCA_NOTIFY_ENABLE_BOOST) g_mock_otg_boost = 1;
+        uint32_t notice[] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 18, fault_id, 1 };
+        annibale_pmic_glink_rx(notice, sizeof(notice));
+    }
+    return rc;
+}
+
+static void test_protection_at_ack(void) {
+    const uint32_t stages[] = { MCA_PROP_ICHG, MCA_PROP_INPUT_SUSPEND, MCA_PROP_CHG_ENABLE };
+    const uint32_t notices[] = { MCA_NOTIFY_CC_SHORT_VBUS, MCA_NOTIFY_ENABLE_BOOST };
+    struct charge_latch latch = { .band = -1 };
+    struct charge_limits lim;
+    charge_limits_for(2500, 3900, XM_DCP, 0, &latch, &lim);
+    assert(lim.enable && !lim.input_suspend);
+    ext_flag = 1;
+    g_tx_mode = TX_OK_REPLY;
+    for (unsigned i = 0; i < 3; i++) {
+        for (unsigned j = 0; j < 2; j++) {
+            memset(&pmic_glink_state, 0, sizeof(pmic_glink_state));
+            annibale_pmic_glink_set_tx(notify_after_ack);
+            g_mock_otg_boost = g_mock_otg_gate = 0;
+            enabled_after = stopped_after = suspended_after = 0;
+            notified = false;
+            fault_after = stages[i];
+            fault_id = notices[j];
+            refuse_stop = i == 1 && j == 0;
+            pmic_glink_poll_and_control(&lim);
+            assert(notified && !enabled_after && !pmic_glink_state.applied_set);
+            assert(pmic_glink_state.stop_unconfirmed == refuse_stop);
+            if (j == 0) assert(stopped_after == 1 && suspended_after == 1);
+            else assert(stopped_after == (i == 2) && !suspended_after);
+        }
+    }
+    /* A battery-only request isolates the input and cannot also enable charging. */
+    struct charge_policy_constraints c = { .battery_only = true };
+    charge_limits_for_ex(2500, 3900, XM_SDP, 0, &c, &latch, &lim);
+    assert(!lim.enable && lim.input_suspend);
+    battery_only = 1;
+    g_ctrl_writes = 0;
+    pmic_glink_poll_and_control(&lim);
+    assert(g_ctrl_writes == 2 && !pmic_glink_state.applied.icl_ma && !pmic_glink_state.applied.fv_mv);
+    assert(g_last_en_sent == 0 && g_last_susp_sent == 1 && pmic_glink_state.applied_set);
+    assert(!pmic_glink_state.applied.enable && pmic_glink_state.applied.input_suspend);
+    battery_only = 0;
+    g_mock_otg_boost = 0;
+    memset(&pmic_glink_state, 0, sizeof(pmic_glink_state));
+}
+
+static void test_partial_buck_write(void) {
+    annibale_pmic_glink_set_tx(mock_tx);
+    ext_flag = 1;
+    g_tx_mode = TX_OK_REPLY;
+    struct charge_latch latch = { .band = -1 };
+    struct charge_limits lim;
+    charge_limits_for(3430, 3950, XM_DCP, 0, &latch, &lim);
+    pmic_glink_poll_and_control(&lim);
+    assert(pmic_glink_state.applied_set && g_last_en_sent == 1);
+
+    /* The pause succeeded. A failed VTERM write leaves the hardware stopped even
+     * when the next valid sample returns to the previous JEITA band. */
+    charge_limits_for(3530, 3950, XM_DCP, 0, &latch, &lim);
+    g_tx_mode = TX_FAIL_PROP;
+    g_fail_prop = MCA_PROP_VTERM;
+    pmic_glink_poll_and_control(&lim);
+    assert(g_last_en_sent == 0 && !pmic_glink_state.applied_set);
+    assert(!pmic_glink_state.stop_unconfirmed && pmic_glink_state.target_valid);
+    struct sysctl_req req = { 0 };
+    assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "applied=0 en=0 susp=0 icl=0 ichg=0 fv=0 iterm=0\n"));
+    charge_limits_for(3250, 3950, XM_DCP, 0, &latch, &lim);
+    g_tx_mode = TX_OK_REPLY;
+    pmic_glink_poll_and_control(&lim);
+    assert(pmic_glink_state.applied_set && g_last_en_sent == 1);
+
+    /* A failed protective stop must still be retried before any enable. */
+    lim.enable = false;
+    g_tx_mode = TX_FAIL_PROP;
+    g_fail_prop = MCA_PROP_CHG_ENABLE;
+    pmic_glink_poll_and_control(&lim);
+    assert(!pmic_glink_state.applied_set && pmic_glink_state.stop_unconfirmed);
+    annibale_pmic_glink_set_tx(NULL);
+    assert(!pmic_glink_state.target_valid && pmic_glink_state.stop_unconfirmed);
+    annibale_pmic_glink_set_tx(mock_tx);
+    g_tx_mode = TX_OK_REPLY;
+    lim.enable = true;
+    pmic_glink_poll_and_control(&lim);
+    assert(!pmic_glink_state.stop_unconfirmed && !pmic_glink_state.applied_set && g_last_en_sent == 0);
+    pmic_glink_poll_and_control(&lim);
+    assert(pmic_glink_state.applied_set && g_last_en_sent == 1);
+    mca_invalidate_supply(true);
+    assert(!pmic_glink_state.applied_set && !pmic_glink_state.target_valid);
+}
+
+static void test_charger_snapshot_age(void) {
+    annibale_pmic_glink_set_tx(mock_tx);
+    struct sysctl_req req = { 0 };
+    const uint32_t ids[] = { MCA_VBUS, MCA_IBUS, MCA_USB_REAL_TYPE, MCA_CHG_STATUS, MCA_PDOS, MCA_OTG_BOOST_EN, MCA_OTG_GATE_EN };
+    const int32_t values[] = { 5050000, 1450000, XM_PD, CHGR_FULLON, 2000, 0, 0 };
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        pmic_glink_state.mca[ids[i]] = (struct mca_answer){
+            .valid = true, .value = values[i], .at = fake_now, .gen = pmic_glink_state.glink_gen };
+    }
+    pmic_glink_state.pdos.slots[0] = (struct mca_pdo){ 5000, 5000, 2000, true, false };
+    pmic_glink_state.pdos.valid_count = 1;
+    charger_select_contract(true, true, 5050000, true, XM_PD, &pmic_glink_state.pdos, &pmic_glink_state.diag_contract);
+    fake_now += MCA_RECENT_NS;
+    struct mca_pdo_table pdos;
+    mca_copy_pdos(&pdos);
+    assert(pdos.valid_count == 1);
+    assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "xm_type=10 type_valid=1 chgr=3 vbus_mv=5050 ibus_ma=1450\n"));
+    assert(strstr(req.text, "contract=1 src=3 mv=5000 ma=2000\n") && strstr(req.text, "pdos=1 mal=0 [0:fix:"));
+    pmic_glink_state.mca[MCA_PDOS].at--;
+    mca_copy_pdos(&pdos);
+    assert(!pdos.valid_count && pmic_glink_state.pdos.valid_count == 1);
+    assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "contract=0 src=0 mv=0 ma=0\n") && strstr(req.text, "pdos=0 mal=0\n"));
+    g_tx_mode = TX_BAD_SEQ;
+    assert(pmic_glink_mca_read(MCA_PROP_VBUS_UV) == MCA_TXN_TIMEOUT);
+    unsigned calls = g_tx_calls;
+    assert(charger_state_sysctl(NULL, NULL, 0, &req) == 0);
+    assert(strstr(req.text, "xm_type=-1 type_valid=0 chgr=-1 vbus_mv=0 ibus_ma=0\n"));
+    assert(strstr(req.text, "boost=-1 gate=-1") && g_tx_calls == calls);
+    assert(pmic_glink_state.mca[MCA_VBUS].value == 5050000);
 }
 
 int main(void) {
@@ -902,7 +1093,10 @@ int main(void) {
     test_cp_safety_guards();
     test_power_hud_getter();
     test_stage3a_hv_fixed_9v();
-    printf("annibale charger policy & MCA safety suite: all 10 groups passed\n");
+    test_protection_at_ack();
+    test_partial_buck_write();
+    test_charger_snapshot_age();
+    printf("annibale charger policy & MCA safety suite: all 13 groups passed\n");
     return 0;
 }
 """

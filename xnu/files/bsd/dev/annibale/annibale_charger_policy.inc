@@ -600,7 +600,7 @@ charge_limits_for_ex(int32_t hundredths, int32_t vbat_mv, int32_t type, int32_t 
 		stop_fault = c->force_stop || (c->fault_mask & CHG_FAULT_STOP_MASK) != 0;
 		isolate = c->battery_only || (c->fault_mask & CHG_FAULT_ISOLATE_MASK) != 0;
 	}
-	limits->enable = ma != 0 && !latch->hot_stop && !latch->ovp && !stop_fault;
+	limits->enable = ma != 0 && !latch->hot_stop && !latch->ovp && !stop_fault && !isolate;
 	limits->input_suspend = isolate;
 	limits->icl_ma = icl_ma;
 	limits->ichg_ma = ichg_ma;

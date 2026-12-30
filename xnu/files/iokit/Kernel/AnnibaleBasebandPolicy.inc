@@ -338,10 +338,28 @@ static struct {
 	uint8_t reg, cs, ps, rat;
 } bb_serving[BBQ_NAS_SUBS];
 static struct {
-	bool want, off, reg_applied;
+	bool want, off, reg_applied, retry;
 	uint16_t base_mode;                     /* non-zero: last successful 0x34 mode_pref observed from MPSS */
-	uint32_t node, port;
 } bb_rat[BBQ_NAS_SUBS];
+static struct {
+	bool want, close, bound;
+	uint32_t node, port;
+	uint64_t server, bind_due;
+} bb_usage[BBQ_NAS_SUBS];
+
+/* The dedicated NAS client carries both preferences. A new server needs its own binding. */
+static void
+bb_nas_target(unsigned sub, const struct bbq_client &client)
+{
+	auto &u = bb_usage[sub];
+	if (u.server != 0 && u.server != client.server_generation) {
+		u.close = true;
+		u.want = bb_rat[sub].want = false;
+	}
+	u.server = client.server_generation;
+	u.node = client.node;
+	u.port = client.port;
+}
 
 /* Record MPSS's own mode_pref (TLV 0x11) from successful NAS 0x34 responses so 4G/5G toggles preserve supported RAT bits. */
 static void
@@ -493,12 +511,12 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 	} else {
 		unsigned sub = c->nas_sub;
 		if ((v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0xa5, &vlen)) != NULL && vlen >= 1u &&
-		    (v[0] == 0) != bb_rat[sub].off) {
+		    ((v[0] == 0) != bb_rat[sub].off || bb_rat[sub].retry)) {
+			bb_nas_target(sub, *c);
 			bb_rat[sub].off = v[0] == 0;
+			bb_rat[sub].retry = false;
 			bb_rat[sub].want = true;
 			bb_rat[sub].reg_applied = bb_rat[sub].off && bb_serving[sub].known && bb_serving[sub].reg == 1u;
-			bb_rat[sub].node = c->node;
-			bb_rat[sub].port = c->port;
 			annibale_modem_kick();
 		}
 		apple = bb_apple_tlvs_only(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5));
@@ -664,19 +682,15 @@ bb_pending_expire(void)
  * driver's: sent on the shared port, the modem stopped answering CommCenter's NAS requests after it (round k24, P13 9.22.5).
  */
 static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests, bb_wds_selftest_arg;
-static struct {
-	bool want, close;                       /* bb_lock: a request to send, the port to close (the MPSS stopped) */
-	uint32_t node, port;                    /* the NAS server */
-} bb_usage[BBQ_NAS_SUBS];
 static struct annibale_qrtr_port *bb_usage_port[BBQ_NAS_SUBS];    /* the worker thread's only */
-static bool bb_usage_bound[BBQ_NAS_SUBS];                         /* worker thread: secondary port bound via 0x45 */
 
 /* Whether policy work (usage preference, 4G/5G mode preference, or reset close) needs the worker now (bb_lock held). */
 static bool
 bb_policy_pending(void)
 {
 	for (unsigned sub = 0; sub < BBQ_NAS_SUBS; sub++) {
-		if (bb_usage[sub].want || bb_usage[sub].close || bb_rat[sub].want) {
+		const auto &u = bb_usage[sub];
+		if (u.close || (!u.bind_due && (u.want || bb_rat[sub].want))) {
 			return true;
 		}
 	}
@@ -707,21 +721,21 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	}
 	if (v[0] != 1u) {
 		sv.usage_sent = false;
+		bb_usage[sub].want = false;
 		bb_rat[sub].reg_applied = false;
 		return;
 	}
 	if (bb_usage_arg == 2u && !sv.usage_sent) {
+		bb_nas_target(sub, bb_qmux.client[slot]);
 		sv.usage_sent = true;
 		bb_usage[sub].want = true;
-		bb_usage[sub].node = bb_qmux.client[slot].node;
-		bb_usage[sub].port = bb_qmux.client[slot].port;
 		kick = true;
 	}
 	if (bb_rat[sub].off && !bb_rat[sub].reg_applied) {
+		bb_nas_target(sub, bb_qmux.client[slot]);
 		bb_rat[sub].reg_applied = true;
+		bb_rat[sub].retry = false;
 		bb_rat[sub].want = true;
-		bb_rat[sub].node = bb_qmux.client[slot].node;
-		bb_rat[sub].port = bb_qmux.client[slot].port;
 		kick = true;
 	}
 	if (kick) {
@@ -729,34 +743,49 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	}
 }
 
+/* Retire this client before another bind so late replies cannot confirm a new request. */
 static void
-bb_qrtr_usage_receive(void *context, uint32_t, uint32_t, const void *data, size_t length)
+bb_usage_bind_failed(unsigned sub)
+{
+	auto &u = bb_usage[sub];
+	u.bind_due = 0;
+	u.close = true;
+	u.want = false;
+	if (bb_rat[sub].want) {
+		bb_rat[sub].retry = true;
+		bb_rat[sub].want = false;
+	}
+}
+
+static void
+bb_qrtr_usage_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
 	unsigned sub = (unsigned)(uintptr_t)context;
 	const uint8_t *sdu = static_cast<const uint8_t *>(data);
-	uint32_t vlen = 0;
-	const uint8_t *v;
+	uint32_t result, err;
 
-	if (length < BBQ_SDU_HDR || sdu[0] != BBQ_RESPONSE || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > length) {
+	if (sub >= BBQ_NAS_SUBS || length > BB_FRAME_MAX || !bbq_wds_result(sdu, (uint32_t)length, &result, &err)) {
 		return;
 	}
 	uint16_t msg = (uint16_t)bbq_rd16(sdu + 3);
-	if (msg != 0x33u && msg != 0x45u) {
-		return;
-	}
-	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &vlen);
-	uint32_t err = v != NULL && vlen == 4u ? bbq_rd16(v + 2) : 0xffffu;
-	if (msg == 0x45u) {
-		if (err != 0) {
-			if (sub < BBQ_NAS_SUBS) {
-				bb_usage_bound[sub] = false;
+	if (msg == 0x45u && bbq_rd16(sdu + 1) == BB_USAGE_TXN_BIND) {
+		IOLockLock(bb_lock);
+		auto &u = bb_usage[sub];
+		if (u.bind_due && !u.close && u.node == node && u.port == port) {
+			if (result == 0 && err == 0 && mach_absolute_time() < u.bind_due) {
+				u.bound = true;
+				u.bind_due = 0;
+			} else {
+				bb_usage_bind_failed(sub);
+				IOLog("annibale-bb: NAS usage bind sub %u failed or expired, error %u\n", sub, err);
 			}
-			IOLog("annibale-bb: NAS usage bind sub %u answer: error %u\n", sub, err);
+			annibale_modem_kick();
 		}
-		return;
+		IOLockUnlock(bb_lock);
+	} else if (msg == 0x33u) {
+		IOLog("annibale-bb: NAS %s preference sub %u answer: error %u\n",
+		    bbq_rd16(sdu + 1) == BB_USAGE_TXN_RAT ? "mode" : "usage", sub, err);
 	}
-	IOLog("annibale-bb: NAS %s preference sub %u answer: error %u\n",
-	    bbq_rd16(sdu + 1) == BB_USAGE_TXN_RAT ? "mode" : "usage", sub, err);
 }
 
 /* The worker thread, bb_lock not held: per-subscription usage and 5G/4G mode preference requests on dedicated ports. */
@@ -774,54 +803,72 @@ bb_usage_poll(void)
 	};
 
 	for (unsigned sub = 0; sub < BBQ_NAS_SUBS; sub++) {
-		bool want, close, rat, rat_off;
-		uint16_t rat_base;
-		uint32_t node, to, rat_node, rat_to;
-		int error;
-
 		IOLockLock(bb_lock);
-		want = bb_usage[sub].want;
-		close = bb_usage[sub].close;
-		node = bb_usage[sub].node;
-		to = bb_usage[sub].port;
-		rat = bb_rat[sub].want;
-		rat_off = bb_rat[sub].off;
-		rat_base = bb_rat[sub].base_mode;
-		rat_node = bb_rat[sub].node;
-		rat_to = bb_rat[sub].port;
-		bb_usage[sub].want = bb_usage[sub].close = bb_rat[sub].want = false;
-		IOLockUnlock(bb_lock);
-		if (close && bb_usage_port[sub] != NULL) {
-			annibale_qrtr.close(bb_usage_port[sub]);
-			bb_usage_port[sub] = NULL;
-			bb_usage_bound[sub] = false;
+		auto &u = bb_usage[sub];
+		if (!u.close && u.bind_due && mach_absolute_time() >= u.bind_due) {
+			bb_usage_bind_failed(sub);
+			IOLog("annibale-bb: NAS usage bind sub %u timed out\n", sub);
 		}
-		if (!want && !rat) {
+		if (u.close) {
+			u.close = u.bound = false;
+			u.bind_due = 0;
+			if (bb_usage_port[sub] != NULL) {
+				IOLockUnlock(bb_lock);
+				annibale_qrtr.close(bb_usage_port[sub]);
+				bb_usage_port[sub] = NULL;
+				IOLockLock(bb_lock);
+			}
+		}
+		if (u.close || u.bind_due || (!u.want && !bb_rat[sub].want)) {
+			IOLockUnlock(bb_lock);
 			continue;
 		}
+		uint32_t node = u.node, to = u.port;
+		uint32_t current_node, current_port;
+		if (!u.server || bb_find_server(NULL, BBQ_SERVICE_NAS, &current_node, &current_port) != u.server ||
+		    current_node != node || current_port != to) {
+			bb_usage_bind_failed(sub);
+			IOLockUnlock(bb_lock);
+			continue;
+		}
+		bool bind = sub != 0 && !u.bound;
+		uint64_t server = u.server;
+		bool want = u.want, rat = bb_rat[sub].want, rat_off = bb_rat[sub].off;
+		uint16_t rat_base = bb_rat[sub].base_mode;
+		if (bind) {
+			/* Keep the latest choices queued until the modem confirms this port's subscription. */
+			clock_interval_to_deadline(BB_ANSWER_SECONDS, kSecondScale, &u.bind_due);
+		} else {
+			u.want = bb_rat[sub].want = false;
+		}
+		IOLockUnlock(bb_lock);
 		if (bb_usage_port[sub] == NULL) {
 			bb_usage_port[sub] = annibale_qrtr.open(bb_qrtr_usage_receive, NULL, (void *)(uintptr_t)sub);
-			bb_usage_bound[sub] = false;
 		}
-		uint32_t bind_node = want ? node : rat_node;
-		uint32_t bind_to = want ? to : rat_to;
-		if (bb_usage_port[sub] == NULL) {
-			error = ENOSPC;
-		} else {
-			error = 0;
-			if (sub != 0 && !bb_usage_bound[sub]) {
-				uint8_t bind[] = { BBQ_REQUEST, BB_USAGE_TXN_BIND, 0, 0x45, 0, 4, 0, 0x01, 1, 0, (uint8_t)sub };
-				error = annibale_qrtr.send(bb_usage_port[sub], bind_node, bind_to, bind, sizeof(bind));
-				if (error == 0) {
-					bb_usage_bound[sub] = true;
-				}
+		int error = bb_usage_port[sub] == NULL ? ENOSPC : 0;
+		if (bind) {
+			uint8_t request[] = { BBQ_REQUEST, BB_USAGE_TXN_BIND, 0, 0x45, 0, 4, 0, 0x01, 1, 0, (uint8_t)sub };
+			if (!error) {
+				error = annibale_qrtr.send(bb_usage_port[sub], node, to, request, sizeof(request));
 			}
+			if (error) {
+				IOLockLock(bb_lock);
+				u.bind_due = 0;
+				if (error != EAGAIN && !u.close) {
+					bb_usage_bind_failed(sub);
+					IOLog("annibale-bb: NAS usage bind sub %u send failed, error %d\n", sub, error);
+				}
+				IOLockUnlock(bb_lock);
+			}
+			continue;
 		}
 		if (want) {
 			int uerr = error == 0 ? annibale_qrtr.send(bb_usage_port[sub], node, to, req, sizeof(req)) : error;
 			if (uerr == EAGAIN) {
 				IOLockLock(bb_lock);
-				bb_usage[sub].want = true;
+				if (!u.close && u.server == server && bb_serving[sub].reg == 1u) {
+					u.want = true;
+				}
 				IOLockUnlock(bb_lock);
 			} else {
 				bb_usage_requests += uerr == 0;
@@ -839,14 +886,20 @@ bb_usage_poll(void)
 			bbq_wr16(mode + 5, mlen - BBQ_SDU_HDR);
 			bbq_wr16(mode + 10, mode_val);
 			bbq_wr32(mode + 19, BB_NR_DISABLE_NONE);
-			int rerr = error == 0 ? annibale_qrtr.send(bb_usage_port[sub], rat_node, rat_to, mode, mlen) : error;
-			if (rerr == EAGAIN) {
+			int rerr = error == 0 ? annibale_qrtr.send(bb_usage_port[sub], node, to, mode, mlen) : error;
+			if (rerr != 0) {
 				IOLockLock(bb_lock);
-				bb_rat[sub].want = true;
+				/* Only backpressure needs another worker turn. A failed transmission must
+				 * still allow an explicit choice of the same mode on the same server. */
+				if (!u.close && u.server == server && bb_rat[sub].off == rat_off && !bb_rat[sub].want) {
+					bb_rat[sub].want = rerr == EAGAIN;
+					bb_rat[sub].retry = rerr != EAGAIN;
+				}
 				IOLockUnlock(bb_lock);
-			} else {
+			}
+			if (rerr != EAGAIN) {
 				IOLog("annibale-bb: NAS mode preference sub %u %s 5G (0x%04x%s): sent to %u:%u, error %d\n",
-				    sub, rat_off ? "without" : "with", mode_val, rat_off ? "" : " +0x2e=0", rat_node, rat_to, rerr);
+				    sub, rat_off ? "without" : "with", mode_val, rat_off ? "" : " +0x2e=0", node, to, rerr);
 			}
 		}
 	}

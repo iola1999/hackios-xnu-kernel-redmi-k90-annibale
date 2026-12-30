@@ -53,6 +53,10 @@ int main(void) {
 
     /* 3. Once Buck ICL=1600 is confirmed applied: sample() requests 9000 mV over 0x21018. */
     pmic_glink_state.applied.icl_ma = 1600;
+    /* sample() uses stub_poll_and_control here. Model the target confirmed by the prior Buck ACK. */
+    pmic_glink_state.target = last_limits;
+    pmic_glink_state.target_valid = last_limits_given;
+    assert(pmic_glink_state.target.enable && pmic_glink_state.target.icl_ma == 1600);
     fake_now += NSEC_PER_SEC;
     set_all(30500, 30000, 31000, 32000, 34000);
     check_charger(1, 1, 57, false, 1600, 3000);

@@ -438,7 +438,7 @@ enum charger_hv_reason {
 	CHARGER_HV_REASON_HOLD       = 6, /* CHLS hold, OVP, hot_stop, OTG, or !enable */
 	CHARGER_HV_REASON_WAIT_ICL   = 7, /* Buck ICL not yet confirmed <= target_icl_ma */
 	CHARGER_HV_REASON_VBUS_OVP   = 8, /* VBUS > 9800 mV -> revert + session block */
-	CHARGER_HV_REASON_TIMEOUT    = 9, /* 9 V VBUS not confirmed within 5 s */
+	CHARGER_HV_REASON_TIMEOUT    = 9, /* missed write ACK or 5 s VBUS confirmation deadline */
 	CHARGER_HV_REASON_BLOCKED    = 10, /* Session blocked after DSP error/timeout/OVP */
 };
 
@@ -549,8 +549,11 @@ charger_hv_stage3a_decide(struct charger_hv_state *st, const struct charger_hv_i
 		block_reason = CHARGER_HV_REASON_NO_ADC5;
 	} else if (in->antiburn_active || !in->antiburn_hv_allowed) {
 		block_reason = CHARGER_HV_REASON_ANTIBURN;
-	} else if (!in->eval9v.eligible) {
+	} else if (!in->eval9v.eligible || !in->vbus_valid || in->vbus_mv <= 4000u ||
+	    (!hv_active && in->vbus_mv > CHARGER_HV_VBUS_5V_MAX_MV)) {
 		block_reason = CHARGER_HV_REASON_INELIGIBLE;
+	} else if (hv_active && (!in->applied_ok || in->applied_icl_ma > safe_icl)) {
+		block_reason = CHARGER_HV_REASON_WAIT_ICL;
 	} else if (st->session_blocked) {
 		block_reason = CHARGER_HV_REASON_BLOCKED;
 	}

@@ -104,6 +104,7 @@ enum mca_txn_status {
 	MCA_TXN_TIMEOUT,
 	MCA_TXN_DSP_ERR,
 	MCA_TXN_STALE_SESSION,
+	MCA_TXN_BLOCKED,
 };
 
 struct mca_answer {
@@ -231,6 +232,7 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 	pmic_glink_state.glink_gen++;
 	pmic_glink_state.tx_fn = tx_fn;
 	pmic_glink_state.applied_set = false;
+	pmic_glink_state.target_valid = false;
 	pmic_glink_state.pending.active = false;
 	pmic_glink_state.pending.done = false;
 	bzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));
@@ -265,6 +267,7 @@ mca_invalidate_supply(bool vbus_safe)
 	lck_mtx_lock(&pmic_glink_lock);
 	pmic_glink_state.supply_gen++;
 	pmic_glink_state.applied_set = false;
+	pmic_glink_state.target_valid = false;
 	pmic_glink_state.mca[MCA_USB_REAL_TYPE].valid = false;
 	pmic_glink_state.mca[MCA_USB_REAL_TYPE].at = 0;
 	pmic_glink_state.mca[MCA_PDOS].valid = false;
@@ -460,6 +463,20 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 	lck_mtx_unlock(&pmic_glink_lock);
 }
 
+static uint64_t
+mca_recent_min(uint64_t now)
+{
+	uint64_t window = 0;
+	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
+	return now > window ? now - window : 0;
+}
+
+static bool
+mca_answer_since(const struct mca_answer *answer, uint32_t gen, uint64_t since)
+{
+	return answer->valid && answer->gen == gen && answer->at != 0 && answer->result == 0 && answer->at >= since;
+}
+
 /* WHICH's value when the DSP answered it with success at mach_absolute_time() SINCE or later. */
 static bool
 mca_since(unsigned which, uint64_t since, int32_t *value)
@@ -468,8 +485,7 @@ mca_since(unsigned which, uint64_t since, int32_t *value)
 
 	lck_mtx_lock(&pmic_glink_lock);
 	const struct mca_answer *answer = &pmic_glink_state.mca[which];
-	answered = answer->valid && answer->gen == pmic_glink_state.glink_gen &&
-	    answer->at != 0 && answer->result == 0 && answer->at >= since;
+	answered = mca_answer_since(answer, pmic_glink_state.glink_gen, since);
 	*value = answer->value;
 	lck_mtx_unlock(&pmic_glink_lock);
 	return answered;
@@ -479,18 +495,15 @@ mca_since(unsigned which, uint64_t since, int32_t *value)
 static bool
 mca_recent(unsigned which, int32_t *value)
 {
-	uint64_t window = 0, now = mach_absolute_time();
-
-	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
-	return mca_since(which, now > window ? now - window : 0, value);
+	return mca_since(which, mca_recent_min(mach_absolute_time()), value);
 }
 
 static void
 mca_copy_pdos(struct mca_pdo_table *out)
 {
 	lck_mtx_lock(&pmic_glink_lock);
-	if (pmic_glink_state.mca[MCA_PDOS].valid &&
-	    pmic_glink_state.mca[MCA_PDOS].gen == pmic_glink_state.glink_gen) {
+	if (mca_answer_since(&pmic_glink_state.mca[MCA_PDOS], pmic_glink_state.glink_gen,
+	    mca_recent_min(mach_absolute_time()))) {
 		*out = pmic_glink_state.pdos;
 	} else {
 		bzero(out, sizeof(*out));
@@ -501,15 +514,12 @@ mca_copy_pdos(struct mca_pdo_table *out)
 static bool
 mca_otg_sourcing_locked(uint64_t now)
 {
-	uint64_t window = 0;
-
-	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
-	uint64_t min_at = now > window ? now - window : 0ULL;
+	uint64_t min_at = mca_recent_min(now);
 	uint32_t gen = pmic_glink_state.glink_gen;
 	const struct mca_answer *b = &pmic_glink_state.mca[MCA_OTG_BOOST_EN];
 	const struct mca_answer *g = &pmic_glink_state.mca[MCA_OTG_GATE_EN];
-	bool b_ok = b->valid && b->gen == gen && b->at != 0 && b->result == 0 && b->at >= min_at;
-	bool g_ok = g->valid && g->gen == gen && g->at != 0 && g->result == 0 && g->at >= min_at;
+	bool b_ok = mca_answer_since(b, gen, min_at);
+	bool g_ok = mca_answer_since(g, gen, min_at);
 	return annibale_otg_is_sourcing(&pmic_glink_state.otg_state,
 	    b_ok, b->at, b->value, g_ok, g->at, g->value);
 }
@@ -528,19 +538,49 @@ mca_otg_sourcing(void)
 static bool
 mca_otg_want_poll_locked(uint64_t now, uint32_t gen)
 {
-	uint64_t window = 0;
-
-	nanoseconds_to_absolutetime(MCA_RECENT_NS, &window);
-	uint64_t min_at = now > window ? now - window : 0ULL;
+	uint64_t min_at = mca_recent_min(now);
 	const struct mca_answer *vb = &pmic_glink_state.mca[MCA_VBUS];
 	const struct mca_answer *rt = &pmic_glink_state.mca[MCA_USB_REAL_TYPE];
 	const struct mca_answer *cg = &pmic_glink_state.mca[MCA_CHG_STATUS];
-	bool vb_pres = vb->valid && vb->gen == gen && vb->at != 0 && vb->result == 0 &&
-	    vb->at >= min_at && vb->value > 4000000;
-	bool rt_ok = rt->valid && rt->gen == gen && rt->at != 0 && rt->result == 0 && rt->at >= min_at;
-	bool cg_ok = cg->valid && cg->gen == gen && cg->at != 0 && cg->result == 0 && cg->at >= min_at;
+	bool vb_pres = mca_answer_since(vb, gen, min_at) && vb->value > 4000000;
+	bool rt_ok = mca_answer_since(rt, gen, min_at);
+	bool cg_ok = mca_answer_since(cg, gen, min_at);
 	return annibale_otg_should_poll(&pmic_glink_state.otg_state, vb_pres, rt_ok,
 	    rt_ok ? rt->value : 0, cg_ok, cg_ok ? cg->value : -1);
+}
+
+/* A transport or supply change invalidates target_valid. RX can also change the role or
+ * latch a fault while a previous write is awaiting its acknowledgement. */
+static bool
+mca_target_safe_locked(void)
+{
+	const struct charge_limits *target = &pmic_glink_state.target;
+	if (!pmic_glink_state.target_valid || pmic_glink_state.stop_unconfirmed) {
+		return false;
+	}
+	if (target->input_suspend) {
+		return !target->enable;
+	}
+	uint32_t stop = target->enable ? CHG_FAULT_STOP_MASK : CHG_FAULT_ISOLATE_MASK;
+	return !os_atomic_load(&battery_only, relaxed) && !(pmic_glink_state.fault_mask & stop) &&
+	       !mca_otg_sourcing_locked(mach_absolute_time());
+}
+
+static bool
+mca_hv_request_safe_locked(void)
+{
+	const struct mca_answer *a = pmic_glink_state.mca;
+	uint32_t gen = pmic_glink_state.glink_gen;
+	uint64_t since = mca_recent_min(mach_absolute_time());
+	return chg_hv_enabled && pmic_glink_state.target.enable && mca_target_safe_locked() &&
+	       pmic_glink_state.applied_set && pmic_glink_state.applied_gen == gen &&
+	       pmic_glink_state.applied.enable && !pmic_glink_state.applied.input_suspend &&
+	       !pmic_glink_state.fault_mask && pmic_glink_state.diag_adc5_active &&
+	       pmic_glink_state.diag_ab_hv_allowed && !pmic_glink_state.diag_ab_active &&
+	       mca_answer_since(&a[MCA_PDOS], gen, since) && mca_answer_since(&a[MCA_USB_REAL_TYPE], gen, since) &&
+	       a[MCA_USB_REAL_TYPE].value >= XM_PD && a[MCA_USB_REAL_TYPE].value <= XM_PPS &&
+	       mca_answer_since(&a[MCA_VBUS], gen, since) && a[MCA_VBUS].value > 4000000 &&
+	       a[MCA_VBUS].value <= CHARGE_PD_5V_MAX_UV;
 }
 
 /*
@@ -571,6 +611,20 @@ pmic_glink_mca_txn(uint32_t opcode, uint32_t property, const void *buf, uint32_t
 	gen = pmic_glink_state.glink_gen;
 
 	if (opcode == BATTMGR_OP_CHG_CTRL && buf != NULL && buf_len > 0 && buf_len <= sizeof(req.data)) {
+		/* Check before registering a command. Stop and isolation remain available on faults. */
+		bool protect = (property == MCA_PROP_CHG_ENABLE && *(const uint8_t *)buf == 0) ||
+		    (property == MCA_PROP_INPUT_SUSPEND && *(const uint8_t *)buf == 1);
+		bool allowed = protect || (!pmic_glink_state.target.input_suspend && mca_target_safe_locked());
+		if (property == MCA_PROP_FIXED_PD_VOLT) {
+			uint32_t mv = buf_len == sizeof(mv) ? charger_read_le32((const uint8_t *)buf) : 0;
+			allowed = mv == CHARGER_HV_TARGET_5V_MV ||
+			    (mv == CHARGER_HV_TARGET_9V_MV && mca_hv_request_safe_locked());
+		}
+		if (!allowed) {
+			mca_record_fail_locked(property, seq, MCA_TXN_BLOCKED);
+			lck_mtx_unlock(&pmic_glink_lock);
+			return MCA_TXN_BLOCKED;
+		}
 		memcpy(req.data, buf, buf_len);
 		for (unsigned i = 0; i < MCA_KEPT; i++) {
 			if (mca_kept[i] == property) {
@@ -652,131 +706,77 @@ pmic_glink_mca_read(uint32_t property)
 	return pmic_glink_mca_txn(BATTMGR_OP_BAT_INFO, property, &zero, sizeof(zero));
 }
 
-/*
- * Ordered Buck write transaction (§6):
- * - Stopping/suspending writes CHG_ENABLE=0 first (and latches stop_unconfirmed
- *   on failure so charging cannot be re-enabled blindly).
- * - Enabling pauses when !applied_set or FV/ITERM change, writes VTERM and ITERM,
- *   tightens decreasing current caps before raising increasing ones, re-checks
- *   protection/session state before releasing INPUT_SUSPEND=0 and enabling
- *   CHG_ENABLE=1 last, and commits applied ONLY after the final confirmed ACK.
- */
+static bool
+mca_stop_buck(void)
+{
+	if (pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 0u) == MCA_TXN_OK) {
+		return true;
+	}
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.stop_unconfirmed = true;
+	lck_mtx_unlock(&pmic_glink_lock);
+	return false;
+}
+
+/* Lower current caps before raising others. CHG_ENABLE is the final acknowledgement. */
 static bool
 pmic_glink_write_limits(const struct charge_limits *limits, bool pause, bool had_applied,
     const struct charge_limits *was, uint32_t expected_glink_gen, uint32_t expected_supply_gen)
 {
-	if (!limits->enable) {
-		if (pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 0u) != MCA_TXN_OK) {
-			lck_mtx_lock(&pmic_glink_lock);
-			pmic_glink_state.stop_unconfirmed = true;
-			pmic_glink_state.applied_set = false;
-			lck_mtx_unlock(&pmic_glink_lock);
-			return false;
-		}
-		if (limits->input_suspend) {
-			if (pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u) != MCA_TXN_OK) {
-				lck_mtx_lock(&pmic_glink_lock);
-				pmic_glink_state.applied_set = false;
-				lck_mtx_unlock(&pmic_glink_lock);
-				return false;
-			}
-		}
-		if (pmic_glink_mca_write_u32(MCA_PROP_VTERM, limits->fv_mv) != MCA_TXN_OK ||
-		    pmic_glink_mca_write_u32(MCA_PROP_ITERM, limits->iterm_ma) != MCA_TXN_OK ||
-		    pmic_glink_mca_write_u32(MCA_PROP_INPUT_CURR, limits->icl_ma) != MCA_TXN_OK) {
-			return false;
-		}
-		if (!limits->input_suspend) {
-			/* Re-check isolate faults before leaving input unsuspended. */
-			if ((mca_fault_mask_snapshot() & CHG_FAULT_ISOLATE_MASK) != 0) {
-				(void)pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u);
-				return false;
-			}
-			if (pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 0u) != MCA_TXN_OK) {
-				return false;
-			}
-		}
-		if (pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 0u) != MCA_TXN_OK) {
-			lck_mtx_lock(&pmic_glink_lock);
-			pmic_glink_state.stop_unconfirmed = true;
-			pmic_glink_state.applied_set = false;
-			lck_mtx_unlock(&pmic_glink_lock);
-			return false;
-		}
-		lck_mtx_lock(&pmic_glink_lock);
-		pmic_glink_state.stop_unconfirmed = false;
-		if (pmic_glink_state.glink_gen == expected_glink_gen &&
-		    pmic_glink_state.supply_gen == expected_supply_gen) {
-			pmic_glink_state.applied = *limits;
-			pmic_glink_state.applied_gen = expected_glink_gen;
-			pmic_glink_state.applied_set = true;
-		}
-		lck_mtx_unlock(&pmic_glink_lock);
-		return true;
-	}
+	bool complete = false, enable_sent = false;
+	bool ichg_first = limits->enable && had_applied && limits->ichg_ma < was->ichg_ma &&
+	    limits->icl_ma >= was->icl_ma;
 
-	/* Enable path: never proceed if a prior stop was unconfirmed. */
-	if (pause && pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 0u) != MCA_TXN_OK) {
-		return false;
+	if ((!limits->enable || pause) && !mca_stop_buck()) {
+		goto finish;
 	}
-	if (limits->input_suspend && pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u) != MCA_TXN_OK) {
-		return false;
+	if (limits->input_suspend) {
+		/* Isolate without touching current or voltage limits while the port may be sourcing. */
+		complete = pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u) == MCA_TXN_OK;
+		goto finish;
 	}
 	if (pmic_glink_mca_write_u32(MCA_PROP_VTERM, limits->fv_mv) != MCA_TXN_OK ||
-	    pmic_glink_mca_write_u32(MCA_PROP_ITERM, limits->iterm_ma) != MCA_TXN_OK) {
-		return false;
+	    pmic_glink_mca_write_u32(MCA_PROP_ITERM, limits->iterm_ma) != MCA_TXN_OK ||
+	    (ichg_first && pmic_glink_mca_write_u32(MCA_PROP_ICHG, limits->ichg_ma) != MCA_TXN_OK) ||
+	    pmic_glink_mca_write_u32(MCA_PROP_INPUT_CURR, limits->icl_ma) != MCA_TXN_OK ||
+	    (limits->enable && !ichg_first && pmic_glink_mca_write_u32(MCA_PROP_ICHG, limits->ichg_ma) != MCA_TXN_OK)) {
+		goto finish;
 	}
-	/* Lowering current caps takes priority over relaxing them (§6 step 2). */
-	bool ichg_first = had_applied && limits->ichg_ma < was->ichg_ma && limits->icl_ma >= was->icl_ma;
-	if (ichg_first) {
-		if (pmic_glink_mca_write_u32(MCA_PROP_ICHG, limits->ichg_ma) != MCA_TXN_OK ||
-		    pmic_glink_mca_write_u32(MCA_PROP_INPUT_CURR, limits->icl_ma) != MCA_TXN_OK) {
-			return false;
-		}
+	if (pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 0u) != MCA_TXN_OK) {
+		goto finish;
+	}
+	if (limits->enable) {
+		enum mca_txn_status st = pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 1u);
+		complete = st == MCA_TXN_OK;
+		enable_sent = complete || st == MCA_TXN_TIMEOUT;
 	} else {
-		if (pmic_glink_mca_write_u32(MCA_PROP_INPUT_CURR, limits->icl_ma) != MCA_TXN_OK ||
-		    pmic_glink_mca_write_u32(MCA_PROP_ICHG, limits->ichg_ma) != MCA_TXN_OK) {
-			return false;
-		}
+		complete = mca_stop_buck();
 	}
-
-	/* Re-check session generation and fault latches before unsuspend/enable (§6 step 3). */
+finish:
 	lck_mtx_lock(&pmic_glink_lock);
-	uint32_t cur_faults = pmic_glink_state.fault_mask;
-	bool aborted = pmic_glink_state.glink_gen != expected_glink_gen ||
-	    pmic_glink_state.supply_gen != expected_supply_gen ||
-	    pmic_glink_state.stop_unconfirmed ||
-	    (cur_faults & CHG_FAULT_STOP_MASK) != 0;
-	lck_mtx_unlock(&pmic_glink_lock);
-	if (aborted) {
-		if (pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 0u) != MCA_TXN_OK) {
-			lck_mtx_lock(&pmic_glink_lock);
-			pmic_glink_state.stop_unconfirmed = true;
-			pmic_glink_state.applied_set = false;
-			lck_mtx_unlock(&pmic_glink_lock);
-		}
-		if ((cur_faults & CHG_FAULT_ISOLATE_MASK) != 0) {
-			(void)pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u);
-		}
-		return false;
-	}
-	if (!limits->input_suspend && pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 0u) != MCA_TXN_OK) {
-		return false;
-	}
-	if (pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 1u) != MCA_TXN_OK) {
-		return false;
-	}
-	lck_mtx_lock(&pmic_glink_lock);
-	if (pmic_glink_state.glink_gen == expected_glink_gen &&
-	    pmic_glink_state.supply_gen == expected_supply_gen &&
-	    !pmic_glink_state.stop_unconfirmed &&
-	    (pmic_glink_state.fault_mask & CHG_FAULT_STOP_MASK) == 0) {
-		pmic_glink_state.applied = *limits;
+	bool same = pmic_glink_state.glink_gen == expected_glink_gen &&
+	    pmic_glink_state.supply_gen == expected_supply_gen;
+	bool confirmed = complete && same && mca_target_safe_locked();
+	if (confirmed) {
+		pmic_glink_state.applied = limits->input_suspend ? (struct charge_limits){ .input_suspend = true } : *limits;
 		pmic_glink_state.applied_gen = expected_glink_gen;
 		pmic_glink_state.applied_set = true;
 	}
+	uint32_t faults = pmic_glink_state.fault_mask;
+	bool isolate = (faults & CHG_FAULT_ISOLATE_MASK) || os_atomic_load(&battery_only, relaxed);
+	bool stop = !pmic_glink_state.stop_unconfirmed && (enable_sent || isolate || (faults & CHG_FAULT_STOP_MASK));
 	lck_mtx_unlock(&pmic_glink_lock);
-	return true;
+
+	/* The last ACK itself may carry a new protection event. Never publish that write as applied. */
+	if (same && !confirmed) {
+		if (stop) {
+			(void)mca_stop_buck();
+		}
+		if (isolate) {
+			(void)pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u);
+		}
+	}
+	return confirmed;
 }
 
 /*
@@ -800,6 +800,7 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 		return;
 	}
 	poll_tick++;
+	bool refresh = (poll_tick % 3) == 1;
 	glink_gen = pmic_glink_state.glink_gen;
 	supply_gen = pmic_glink_state.supply_gen;
 	had_applied = pmic_glink_state.applied_set && pmic_glink_state.applied_gen == glink_gen;
@@ -817,12 +818,17 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	} else {
 		pmic_glink_state.otg_write_skip_logged = false;
 	}
+	pmic_glink_state.target_valid = limits != NULL;
 	if (limits != NULL) {
 		pmic_glink_state.target = *limits;
-		pmic_glink_state.target_valid = true;
 		voltage = !had_applied || limits->fv_mv != was.fv_mv || limits->iterm_ma != was.iterm_ma;
-		changed = voltage || limits->enable != was.enable || limits->input_suspend != was.input_suspend ||
+		changed = limits->input_suspend ? (!had_applied || !was.input_suspend || was.enable) :
+		    voltage || limits->enable != was.enable || was.input_suspend ||
 		    limits->icl_ma != was.icl_ma || limits->ichg_ma != was.ichg_ma;
+		/* Even the first ACK can pause charging. Only a complete write can confirm the new state. */
+		if (changed || refresh) {
+			pmic_glink_state.applied_set = false;
+		}
 	}
 	lck_mtx_unlock(&pmic_glink_lock);
 
@@ -835,18 +841,15 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 		bool need_suspend = (mca_fault_mask_snapshot() & CHG_FAULT_ISOLATE_MASK) != 0 ||
 		    battery_only != 0 || (limits != NULL && limits->input_suspend);
 		bool need_action = stop_unconf || !had_applied || was.enable ||
-		    (need_suspend && !was.input_suspend) || (poll_tick % 3) == 1;
+		    (need_suspend && !was.input_suspend) || refresh;
 		if (need_action) {
 			bool stop_ok = pmic_glink_mca_write_u8(MCA_PROP_CHG_ENABLE, 0u) == MCA_TXN_OK;
 			bool susp_ok = !need_suspend ||
 			    pmic_glink_mca_write_u8(MCA_PROP_INPUT_SUSPEND, 1u) == MCA_TXN_OK;
 			lck_mtx_lock(&pmic_glink_lock);
-			if (stop_ok) {
-				pmic_glink_state.stop_unconfirmed = false;
-			} else {
-				pmic_glink_state.stop_unconfirmed = true;
-			}
-			if (stop_ok && susp_ok && pmic_glink_state.glink_gen == glink_gen) {
+			bool same = pmic_glink_state.glink_gen == glink_gen && pmic_glink_state.supply_gen == supply_gen;
+			pmic_glink_state.stop_unconfirmed = !stop_ok || !same;
+			if (stop_ok && susp_ok && same) {
 				pmic_glink_state.applied.enable = false;
 				if (need_suspend) {
 					pmic_glink_state.applied.input_suspend = true;
@@ -867,12 +870,14 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 		if (skip_otg_log) {
 			printf("battery: OTG 5 V boost active; skipping Buck charger writes\n");
 		}
-	} else if (changed || (poll_tick % 3) == 1) {
+	} else if (changed || refresh) {
 		bool ok = pmic_glink_write_limits(limits, voltage, had_applied, &was, glink_gen, supply_gen);
-		if (changed && ok) {
-			printf("battery: MCA charging %s: FV %u mV, ITERM %u mA, ICHG %u mA, ICL %u mA%s\n",
+		if (changed && ok && limits->input_suspend) {
+			printf("battery: MCA charging stopped (input suspended)\n");
+		} else if (changed && ok) {
+			printf("battery: MCA charging %s: FV %u mV, ITERM %u mA, ICHG %u mA, ICL %u mA\n",
 			    limits->enable ? "on" : "stopped", limits->fv_mv, limits->iterm_ma, limits->ichg_ma,
-			    limits->icl_ma, limits->input_suspend ? " (input suspended)" : "");
+			    limits->icl_ma);
 		} else if (!ok) {
 			uint32_t fp, fs, fr;
 
@@ -916,6 +921,14 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 #ifdef KERNEL
 #define CHARGER_STATE_REPORT_SIZE 2048
 
+/* A timed-out request leaves the most recent successful answer in the transport. */
+static int32_t
+mca_report_value_locked(unsigned which, uint64_t since, int32_t unavailable)
+{
+	const struct mca_answer *a = &pmic_glink_state.mca[which];
+	return mca_answer_since(a, pmic_glink_state.glink_gen, since) ? a->value : unavailable;
+}
+
 static int
 charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
@@ -927,10 +940,11 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 		return ENOMEM;
 	}
 	lck_mtx_lock(&pmic_glink_lock);
-	struct mca_answer vbus = pmic_glink_state.mca[MCA_VBUS];
-	struct mca_answer ibus = pmic_glink_state.mca[MCA_IBUS];
-	struct mca_answer chgr = pmic_glink_state.mca[MCA_CHG_STATUS];
-	struct mca_answer rtype = pmic_glink_state.mca[MCA_USB_REAL_TYPE];
+	uint64_t now = mach_absolute_time(), since = mca_recent_min(now);
+	int32_t vbus = mca_report_value_locked(MCA_VBUS, since, 0);
+	int32_t ibus = mca_report_value_locked(MCA_IBUS, since, 0);
+	int32_t chgr = mca_report_value_locked(MCA_CHG_STATUS, since, -1);
+	int32_t rtype = mca_report_value_locked(MCA_USB_REAL_TYPE, since, -1);
 	struct mca_pdo_table pdos = pmic_glink_state.pdos;
 	struct charge_limits tgt = pmic_glink_state.target;
 	struct charge_limits app = pmic_glink_state.applied;
@@ -947,8 +961,21 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	uint32_t fail_seq = pmic_glink_state.last_fail_seq;
 	uint32_t fail_reason = pmic_glink_state.last_fail_reason;
 	bool tx_ready = pmic_glink_state.tx_fn != NULL;
-	bool applied_set = pmic_glink_state.applied_set;
+	bool applied_set = pmic_glink_state.applied_set && pmic_glink_state.applied_gen == glink_gen;
 	bool target_valid = pmic_glink_state.target_valid;
+	if (!applied_set) {
+		bzero(&app, sizeof(app));
+	}
+	if (!target_valid) {
+		bzero(&tgt, sizeof(tgt));
+	}
+	if (!mca_answer_since(&pmic_glink_state.mca[MCA_PDOS], glink_gen, since)) {
+		bzero(&pdos, sizeof(pdos));
+	}
+	if (vbus <= 4000000 || rtype <= XM_UNKNOWN ||
+	    (ctr.source >= CHG_CONTRACT_PDO_5V && !pdos.valid_count)) {
+		bzero(&ctr, sizeof(ctr));
+	}
 	bool stop_unconf = pmic_glink_state.stop_unconfirmed;
 	bool temp_valid = pmic_glink_state.diag_temp_valid;
 	uint8_t chls_w = pmic_glink_state.diag_chls_written;
@@ -984,10 +1011,10 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	uint8_t ab_hot_ch = pmic_glink_state.diag_ab_hot_ch;
 	int32_t ab_hot_c = pmic_glink_state.diag_ab_hot_c;
 	int32_t ab_rate_cs = pmic_glink_state.diag_ab_rate_cs;
-	struct mca_answer otg_b = pmic_glink_state.mca[MCA_OTG_BOOST_EN];
-	struct mca_answer otg_g = pmic_glink_state.mca[MCA_OTG_GATE_EN];
+	int32_t otg_b = mca_report_value_locked(MCA_OTG_BOOST_EN, since, -1);
+	int32_t otg_g = mca_report_value_locked(MCA_OTG_GATE_EN, since, -1);
 	struct annibale_otg_source_state otg_st = pmic_glink_state.otg_state;
-	bool otg_src = mca_otg_sourcing_locked(mach_absolute_time());
+	bool otg_src = mca_otg_sourcing_locked(now);
 	struct charger_hv_state hv = pmic_glink_state.hv;
 	uint32_t hv_req_ok = pmic_glink_state.hv_req_ok, hv_req_err = pmic_glink_state.hv_req_err;
 	uint32_t hv_rev_ok = pmic_glink_state.hv_rev_ok, hv_rev_err = pmic_glink_state.hv_rev_err;
@@ -1007,9 +1034,7 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	    "pdos=%u mal=%u",
 	    charger_fsm_name(fsm), glink_gen, supply_gen, tx_ready ? 1u : 0u,
 	    stop_unconf ? 1u : 0u, temp_valid ? 1u : 0u,
-	    rtype.valid ? rtype.value : -1, rtype.valid ? 1u : 0u,
-	    chgr.valid ? chgr.value : -1,
-	    vbus.valid ? vbus.value / 1000 : 0, ibus.valid ? ibus.value / 1000 : 0,
+	    rtype, rtype >= 0 ? 1u : 0u, chgr, vbus / 1000, ibus / 1000,
 	    ctr.confirmed ? 1u : 0u, ctr.source, ctr.voltage_mv, ctr.current_ma,
 	    target_valid ? 1u : 0u, tgt.enable ? 1u : 0u, tgt.input_suspend ? 1u : 0u,
 	    tgt.icl_ma, tgt.ichg_ma, tgt.fv_mv, tgt.iterm_ma,
@@ -1049,7 +1074,7 @@ charger_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	    "hv en=%u req=%u conf=%u rev=%u blk=%u reason=%u pdo=%u icl=%u ok=%u/%u err=%u/%u\n",
 	    otg_src ? 1u : 0u, otg_st.notify_enable_boost ? 1u : 0u,
 	    otg_st.notify_otg_cp_cfg ? 1u : 0u,
-	    otg_b.valid ? otg_b.value : -1, otg_g.valid ? otg_g.value : -1,
+	    otg_b, otg_g,
 	    otg_st.notify_boost_count, otg_st.notify_cp_count,
 	    chg_hv_enabled ? 1u : 0u, hv.requested_mv, hv.confirmed_mv,
 	    hv.revert_pending ? 1u : 0u, hv.session_blocked ? 1u : 0u,

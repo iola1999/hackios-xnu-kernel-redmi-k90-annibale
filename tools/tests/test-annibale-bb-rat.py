@@ -8,7 +8,7 @@ Exercises:
 - Re-applying 4G once on fresh registration (reg=1) when requested at boot before SIM activation
 - Avoiding duplicate 4G sends when toggled live while already registered
 - Immediate annibale_modem_kick() wakeup and annibale_bb_pending() reporting for policy work
-- EAGAIN retry for usage preference and sub-1 bind (0x45) retry after non-zero QMI bind error
+- Secondary NAS binding, pending preference changes, rejection, EAGAIN and MPSS reset
 """
 from pathlib import Path
 import subprocess
@@ -87,8 +87,9 @@ static int fake_send(annibale_qrtr_port *port, uint32_t node, uint32_t to, const
 static int fake_lookup(annibale_qrtr_port *, uint32_t, uint32_t, uint32_t) { return 0; }
 static void fake_close(annibale_qrtr_port *port) { assert(!locked && port->open); port->open = false; ++closes; }
 extern "C" const struct annibale_qrtr_ops annibale_qrtr = { fake_open, fake_send, fake_lookup, fake_close };
+static uint64_t nas_generation = 1;
 extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port) {
-    if (service == BBQ_SERVICE_NAS) { *node = 0; *port = 41; return 1; }
+    if (service == BBQ_SERVICE_NAS) { *node = 0; *port = 41; return nas_generation; }
     return 0;
 }
 extern "C" void annibale_modem_kick(void) { kicks++; }
@@ -176,6 +177,12 @@ static void deliver_0x34_rsp(annibale_qrtr_port *port, uint16_t txn, uint16_t er
     };
     port->receive(port->context, 0, 41, s, sizeof(s));
 }
+static void bind_reply(annibale_qrtr_port *port, uint8_t result, uint8_t error,
+                       uint8_t txn = BB_USAGE_TXN_BIND, uint32_t node = 0, uint32_t from = 41) {
+    uint8_t s[] = { BBQ_RESPONSE, txn, 0, 0x45, 0, 7, 0, 0x02, 4, 0, result, 0, error, 0 };
+    assert(port->open);
+    port->receive(port->context, node, from, s, sizeof(s));
+}
 
 int main(void) {
     bb_lock = &lock_object;
@@ -257,24 +264,97 @@ int main(void) {
     annibale_bb_poll();
     assert(sends == 10);
 
-    /* 5. Usage EAGAIN retry and sub-1 0x45 bind error recovery. */
+    /* 5. Queue both secondary preferences behind one bind and let the worker sleep while waiting. */
     bb_usage_arg = 2;
     send_error = EAGAIN;
     deliver_serving(mux1, 1, 12);
-    assert(drain_ch(1) == 1 && annibale_bb_pending() == 1);
+    send_apple_5g(1, sub1, 30, 0);
+    assert(drain_ch(1) == 2 && annibale_bb_pending() == 1);
     annibale_bb_poll();
-    assert(sends == 10 && annibale_bb_pending() == 1); /* usage retained on EAGAIN */
+    assert(sends == 10 && annibale_bb_pending() == 1);
     send_error = 0;
     annibale_bb_poll();
-    assert(sends == 12 && bbq_rd16(sent[10].data + 3) == 0x45u && bbq_rd16(sent[11].data + 3) == 0x33u);
-    /* Simulate non-zero bind error on sub 1 -> clears bb_usage_bound[1], so next 4G send re-binds sub 1. */
-    uint8_t bind_err[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, BB_USAGE_TXN_BIND, 0, 0x45, 0, 7, 0, 0x02, 4, 0, 1, 0, 3, 0 };
-    sent[10].port->receive(sent[10].port->context, 0, 41, bind_err, sizeof(bind_err));
-    send_apple_5g(1, sub1, 30, 0);
+    assert(sends == 11 && bbq_rd16(sent[10].data + 3) == 0x45u && sent[10].data[10] == 1);
+    auto *first = sent[10].port;
+    bind_reply(first, 0, 0, 7);
+    bind_reply(first, 0, 0, BB_USAGE_TXN_BIND, 1);
+    bind_reply(first, 0, 0, BB_USAGE_TXN_BIND, 0, 42);
+    bind_reply(first, 1, 0);
+    assert(!annibale_bb_pending());
+    annibale_bb_poll();
+    assert(sends == 11);
+    bind_reply(first, 1, 3);
+    annibale_bb_poll();
+    assert(sends == 11 && !first->open && !annibale_bb_pending());
+
+    /* 6. Retry an unchanged user choice on a new client. A lost reply must not hold that client forever. */
+    send_apple_5g(1, sub1, 31, 0);
     assert(drain_ch(1) == 1);
     annibale_bb_poll();
-    assert(sends == 14 && bbq_rd16(sent[12].data + 3) == 0x45u && bbq_rd16(sent[13].data + 3) == 0x33u);
-    assert(sent[13].len == BBQ_SDU_HDR + 9 && bbq_rd16(sent[13].data + 10) == 0x001cu);
+    assert(sends == 12 && sent[11].port != first && bbq_rd16(sent[11].data + 3) == 0x45u);
+    now_abs += BB_ANSWER_SECONDS * (uint64_t)kSecondScale;
+    annibale_bb_poll();
+    assert(sends == 12 && !sent[11].port->open && !annibale_bb_pending());
+    drain_ch(0);
+    drain_ch(1);
+
+    /* 7. A setting changed while binding supersedes the queued mode. EAGAIN must retain both writes. */
+    deliver_serving(mux1, 0, 0);
+    deliver_serving(mux1, 1, 12);
+    assert(drain_ch(1) == 2);
+    annibale_bb_poll();
+    assert(sends == 13 && bbq_rd16(sent[12].data + 3) == 0x45u);
+    auto *bound = sent[12].port;
+    send_apple_5g(1, sub1, 32, 1);
+    assert(drain_ch(1) == 1 && !annibale_bb_pending());
+    annibale_bb_poll();
+    assert(sends == 13);
+    bind_reply(bound, 0, 0);
+    assert(annibale_bb_pending());
+    send_error = EAGAIN;
+    annibale_bb_poll();
+    assert(sends == 13 && annibale_bb_pending());
+    send_error = 0;
+    annibale_bb_poll();
+    assert(sends == 15 && !annibale_bb_pending());
+    assert(sent[13].port == bound && bbq_rd16(sent[13].data + 3) == 0x33u && sent[13].data[11] == 0x21);
+    assert(sent[14].port == bound && bbq_rd16(sent[14].data + 3) == 0x33u && bbq_rd16(sent[14].data + 10) == 0x005cu);
+
+    /* An I/O failure waits for a fresh user request, even if it selects the same mode. */
+    send_error = EIO;
+    send_apple_5g(1, sub1, 33, 0);
+    assert(drain_ch(1) == 1);
+    annibale_bb_poll();
+    assert(!annibale_bb_pending() && sends == 15);
+    send_error = 0;
+    annibale_bb_poll();
+    assert(sends == 15);
+    send_apple_5g(1, sub1, 34, 0);
+    assert(drain_ch(1) == 1 && annibale_bb_pending());
+    annibale_bb_poll();
+    assert(sends == 16 && sent[15].port == bound && bbq_rd16(sent[15].data + 10) == 0x001cu);
+
+    /* Neither subscription can send across withdrawal and reuse of the same NAS port number. */
+    send_apple_5g(1, sub1, 35, 1);
+    send_apple_5g(0, sub0, 36, 1);
+    assert(drain_ch(1) == 1 && drain_ch(0) == 1 && bb_rat[0].want && bb_rat[1].want);
+    nas_generation++;
+    annibale_bb_poll();
+    annibale_bb_poll();
+    assert(sends == 16 && !bound->open && !annibale_bb_pending());
+    annibale_bb_modem_reset();
+    annibale_bb_poll();
+    drain_ch(0);
+    drain_ch(1);
+    sub1 = open_nas(1);
+    send_bind_sub(1, sub1, 37, 1);
+    send_apple_5g(1, sub1, 38, 0);
+    annibale_bb_poll();
+    assert(sends == 18 && bbq_rd16(sent[17].data + 3) == 0x45u);
+    annibale_bb_modem_reset();
+    bind_reply(sent[17].port, 0, 0);
+    annibale_bb_poll();
+    assert(sends == 18 && !sent[17].port->open && !annibale_bb_pending());
 
     puts("bb rat policy: PASS");
     return 0;
@@ -289,10 +369,12 @@ MUTATIONS = (
     ("drop-0x34-snoop", "bb_nas_observe_pref(bbq_mux_sub(m), sdu, (uint32_t)length);", ";"),
     ("drop-reg-reapply", "if (bb_rat[sub].off && !bb_rat[sub].reg_applied) {", "if (false && !bb_rat[sub].reg_applied) {"),
     ("drop-policy-pending", "|| bb_policy_pending();", ";"),
-    ("drop-a5-kick", "\t\t\tbb_rat[sub].port = c->port;\n\t\t\tannibale_modem_kick();",
-     "\t\t\tbb_rat[sub].port = c->port;"),
+    ("drop-a5-kick", "\t\t\tannibale_modem_kick();\n\t\t}\n\t\tapple =", "\t\t}\n\t\tapple ="),
     ("drop-usage-eagain", "if (uerr == EAGAIN) {", "if (false && uerr == EAGAIN) {"),
-    ("drop-bind-err-clear", "bb_usage_bound[sub] = false;\n\t\t\t}", "}"),
+    ("accept-rejected-bind", "result == 0 && err == 0 && mach_absolute_time() < u.bind_due", "true"),
+    ("spin-on-bind", "!u.bind_due && (u.want || bb_rat[sub].want)", "(u.want || bb_rat[sub].want)"),
+    ("reuse-old-server", "bb_find_server(NULL, BBQ_SERVICE_NAS, &current_node, &current_port) != u.server",
+     "bb_find_server(NULL, BBQ_SERVICE_NAS, &current_node, &current_port) == 0"),
 )
 
 
