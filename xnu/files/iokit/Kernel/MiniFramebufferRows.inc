@@ -39,6 +39,7 @@ l10r_to_bgra(uint32_t p)
 }
 
 struct RowJob {
+	MiniIOSurface * ui;             /* full-screen, premultiplied BGRA, held by the queued swap */
 	uint8_t *       dstBase;
 	const uint8_t * pixels;
 	uint32_t        stride, copyStride;
@@ -103,6 +104,26 @@ fb_draw_span(const uint32_t * from, uint32_t * __restrict dst, const uint32_t * 
 	}
 }
 
+static inline uint32_t fbLoadOverlayPixel(const uint8_t * row, uint32_t column);
+static inline uint64_t fbYuvStep(uint32_t src, uint32_t dst);
+
+/* Only [x0,x1) in the scratch row contains the scaled lower layer. Fill all other
+ * pixels over transparent black. Never read back the write-combined panel. */
+static inline void
+fbCompositeUiRow(uint32_t * to, const uint8_t * front, uint32_t width, uint64_t step, uint32_t * lower,
+    uint32_t x0, uint32_t x1, struct fb_pixel_mirror * mirror, int32_t y)
+{
+	uint32_t * row = lower ? lower : to;
+	for (uint32_t x = 0; x < width; x++) {
+		uint32_t sp = fbLoadOverlayPixel(front, (uint32_t) (x * step >> 32));
+		row[x] = x >= x0 && x < x1 ? fb_pixel_src_over(row[x], sp) : (sp >> 24 ? sp : 0);
+	}
+	if (lower) {
+		fb_pixel_mirror_row(mirror, y, lower, 0, width);
+		memcpy(to, lower, (size_t) width * 4u);
+	}
+}
+
 void
 IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * islandRow)
 {
@@ -113,6 +134,8 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	bool filter = job->filter;
 	bool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');
 	struct fb_pixel_mirror * mirror = overlayMirror();
+	MiniIOSurface * ui = job->ui;
+	uint64_t step = ui ? fbYuvStep(ui->info.width, fPanelWidth) : 0;
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -124,7 +147,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
 		bool island_row = fSingleLayer && (uint32_t) (y - fIsland.y0) < (uint32_t) fIsland.h;
 		bool overlay_row = mirror != NULL && (uint32_t) (y - mirror->y0) < mirror->height;
-		out = islandRow != NULL && island_row ? islandRow : to;
+		const uint8_t * front = ui ? ui->pixels() + (uint64_t) y * ui->info.height / fPanelHeight * ui->info.bytesPerRow : NULL;
+		if (front && (y < py0 || y >= py1)) {
+			fbCompositeUiRow(to, front, fPanelWidth, step, overlay_row ? islandRow : NULL, 0, 0, mirror, y);
+			continue;
+		}
+		out = islandRow != NULL && (island_row || front) ? islandRow : to;
 		if (job->unscaled) {
 			int32_t r = y - py0;
 
@@ -237,6 +265,10 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			}
 		} else {
 			fb_draw_span(from, out + cx0, fColumn, fColumnWeight, cx0, cx1, (uint32_t) sw, filter, is_l10r);
+		}
+		if (front) {
+			fbCompositeUiRow(to, front, fPanelWidth, step, out, cx0, cx1, mirror, y);
+			continue;
 		}
 		/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */
 		if (fSingleLayer) {
@@ -726,7 +758,7 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
  * step, bilinear (or nearest neighbour: fb_filter=0).
  */
 bool
-IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing)
+IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing, MiniIOSurface * ui)
 {
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
@@ -772,6 +804,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (cx1 <= cx0 || cy1 <= cy0) {
 		return false;
 	}
+	if (ui && (fDiff || fPanelWidth > 65536)) {
+		return false;
+	}
 	if (fSingleLayer && overlayMirror() == NULL && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
 		return true;
 	}
@@ -804,11 +839,17 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	filter = filter && fBlendRow != NULL;
 	islandMask(&fIsland, fPanelWidth, fPanelHeight);
 	/* a row each drawer makes the island's rows in (drawRows()); a drawer without one masks in place */
-	if (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL) {
+	if (ui || (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL)) {
 		for (unsigned i = 0; i < fThreads && i < 8; i++) {
-			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
+			if (!fIslandRow[i]) {
+				fIslandRow[i] = IONew(uint32_t, fPanelWidth);
+				if (ui && !fIslandRow[i]) {
+					return false;
+				}
+			}
 		}
 	}
+	job.ui = ui;
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
 	job.pixelFormat = s->info.pixelFormat;
@@ -817,7 +858,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cx0 = cx0; job.cx1 = cx1;
 	job.bufferSeq = fBufferSeq[targetBuf];
 	job.filter = filter;
-	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	job.unscaled = !ui && px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
 	fLastBufSeqBefore = job.bufferSeq;
 	uint64_t dirty_began = timing ? mach_absolute_time() : 0;
 	bool has_dirty_band = dirtyBand(&job);
@@ -875,7 +916,13 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		}
 	}
 	fDrewNearest = fDrewNearest || (gFilter == 2 && !fSettling && !fFilterFrame);
-	flip_band(&job.by0, &job.by1, job.py0, job.py1);
+	if (ui) {
+		job.by0 = 0;
+		job.by1 = (int32_t) fPanelHeight;
+		flip_whole();
+	} else {
+		flip_band(&job.by0, &job.by1, job.py0, job.py1);
+	}
 	fLastBy0 = job.by0;
 	fLastBy1 = job.by1;
 	fLastAllDirty = job.allDirty;
@@ -902,7 +949,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			timing->topRows = job.topRows;
 		}
 	}
-	if (job.allDirty) {
+	if (ui) {
+		fIslandFresh = true;
+		fAllChangedSeq = ++fRowSeq;
+		overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+	} else if (job.allDirty) {
 		if (fSingleLayer && (cx0 > 0 || cy0 > 0 || cx1 < (int32_t) fPanelWidth || cy1 < (int32_t) fPanelHeight)) {
 			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
 		} else {

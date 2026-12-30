@@ -605,6 +605,13 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	 * scrolling UI can update slot 1 alone. A planar slot 1 is video. */
 	bool uiOverZero = layers == 0x3 && surfaces[0] && surfaces[1] &&
 	    surfaces[1]->info.planeCount == 0 && surfaces[1]->info.bytesPerElement == 4;
+	MiniIOSurface * ui = NULL;
+	if ((layers == 0x6 || uiOverZero) && fbValidOverlay(surfaces[1]) &&
+	    surfaces[1]->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') &&
+	    fbFullRect(swap + SWAP_SOURCE(1), surfaces[1]->info.width, surfaces[1]->info.height) &&
+	    fbFullRect(swap + SWAP_DEST(1), fWidth, fHeight)) {
+		ui = surfaces[1];
+	}
 	for (int pass = SWAP_LAYERS - 1; pass >= 0; pass--) {
 		int layer = uiOverZero && pass < 2 ? 1 - pass : pass;
 		uint32_t sid = swapWord(swap, SWAP_SURFACE((unsigned) layer));
@@ -641,16 +648,9 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3],
 				    s->planes[0].bytesPerRow, s->planes[1].bytesPerRow, fbSurfaceYCbCrMatrix(s), layers);
 			}
-			MiniIOSurface *ui = NULL;
-			if (layers == 0x6 && layer == 2 && fbValidOverlay(surfaces[1]) &&
-			    surfaces[1]->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') &&
-			    fbFullRect(swap + SWAP_SOURCE(1), surfaces[1]->info.width, surfaces[1]->info.height) &&
-			    fbFullRect(swap + SWAP_DEST(1), fWidth, fHeight)) {
-				ui = surfaces[1];
-			}
-			if (drawYuvLayer(s, src, dst, !hasUnderlay, ui)) {
+			if (drawYuvLayer(s, src, dst, !hasUnderlay, layer == 2 ? ui : NULL)) {
 				hasUnderlay = true;
-				composedUi = ui != NULL;
+				composedUi = layer == 2 && ui != NULL;
 			}
 		} else if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
 			if (!fGraphics) {
@@ -660,18 +660,23 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			if (hasUnderlay) {
 				compositeLayerOver(s, src, dst);
 			} else {
-				bool clearedUnderlay = false;
-				/* Transparent UI exposes the first drawn surface's margins in any slot.
-				 * drawLayer clears them for single-layer frames and defaults empty dst to fullscreen. */
-				if (!fSingleLayer && dst[2] > 0 && dst[3] > 0 &&
+				bool margins = !fSingleLayer && dst[2] > 0 && dst[3] > 0 &&
 				    (dst[0] > 0 || dst[1] > 0 || (int64_t) dst[0] + dst[2] < fWidth ||
-				    (int64_t) dst[1] + dst[3] < fHeight)) {
-					clearPanel();
-					fIslandFresh = true;
-					clearedUnderlay = true;
+				    (int64_t) dst[1] + dst[3] < fHeight);
+				if (margins) {
+					/* Match the scale transition made by clearPanel before the first layer. */
+					flip_dpu_scale_fallback();
 				}
-				if (drawLayer(s, src, dst, fSingleLayer ? timing : NULL) || clearedUnderlay) {
+				if (ui && s != ui && fbValidOverlay(s) && s->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') &&
+				    drawLayer(s, src, dst, NULL, ui)) {
 					hasUnderlay = true;
+					composedUi = true;
+				} else {
+					if (margins) {
+						clearPanel();
+						fIslandFresh = true;
+					}
+					hasUnderlay = drawLayer(s, src, dst, fSingleLayer ? timing : NULL) || margins;
 				}
 			}
 			if (layer == 0) {

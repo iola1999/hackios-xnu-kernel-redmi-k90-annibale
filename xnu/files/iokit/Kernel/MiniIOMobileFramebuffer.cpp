@@ -445,7 +445,7 @@ public:
 	static void presenterMain(void * self, wait_result_t result);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void reportFrameTimes(void);
-	bool drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
+	bool drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL, MiniIOSurface * ui = NULL);
 	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg, MiniIOSurface * ui);
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
@@ -464,7 +464,7 @@ public:
 	uint64_t        fHelperGeneration;
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
-	uint32_t *      fIslandRow[8];          /* a panel row per drawer (0 the presenter) for the island's rows: drawRows() */
+	uint32_t *      fIslandRow[8];          /* one scratch row per drawer for the island and layered BGRA */
 	bool ensureRecBuffer(uint32_t wantMB);
 	void resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, bool scanout);
 	uint64_t recBytes(void) const;

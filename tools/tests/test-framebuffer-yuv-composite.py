@@ -90,7 +90,8 @@ struct IOMobileFramebuffer {
     void overlayMarkMirrorValid(int32_t, int32_t, int32_t, int32_t) {}
     bool islandCovers(int32_t, int32_t, int32_t, int32_t) { return false; }
     void islandPanel() {}
-    bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *) {
+    bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *, MiniIOSurface *ui = nullptr) {
+        if (ui) return false;  // Full row rendering is exercised by test-fb-flip-rows.py.
         /* Unscaled BGRA base rows follow drawRows(). All blending runs in the driver. */
         assert(!fSingleLayer && s->info.pixelFormat == 0x42475241);
         int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];

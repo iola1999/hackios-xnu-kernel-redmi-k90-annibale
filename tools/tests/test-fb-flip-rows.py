@@ -191,7 +191,7 @@ public:
     bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool, MiniIOSurface *);
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *);
-    bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);
+    bool drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL, MiniIOSurface *ui = NULL);
     bool drawDpuScaled(MiniIOSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
                        int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming *timing);
     void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
@@ -251,6 +251,51 @@ static uint32_t swapWord(const uint8_t *input, unsigned offset) {
     return value;
 }
 __YUV_INC__
+
+/* Reference the unfused renderer for both detached slots. fDiff keeps the intermediate
+ * panel available. The top image deliberately starts at a byte offset. */
+static void check_bgra_pair() {
+    constexpr unsigned W=127, H=233, uw=141, uh=251, sw=66, sh=107, pitch=uw*4+3;
+    constexpr unsigned bgra=FOURCC('B','G','R','A');
+    std::vector<uint32_t> image(sw*sh), panel[2], mirror[2];
+    std::vector<uint8_t> ui(3+pitch*uh);
+    for (unsigned i=0; i<image.size(); ++i) image[i]=0xff000000u | ((i*4021u)&0xffffff);
+    const unsigned colors[]={0,0x82005160u,0xff556677u,0x00001122u,0x10101010u};
+    for (unsigned y=0; y<uh; ++y) for (unsigned x=0; x<uw; ++x)
+        memcpy(ui.data()+3+y*pitch+4*x, &colors[(x+y*3)%5], 4);
+    MiniIOSurface base={{sw,sh,sw*4,bgra,4,0,sw*sh*4,0}}, top={{uw,uh,pitch,bgra,4,0,(unsigned)ui.size(),3}};
+    base.buf=base.kpixels=(uint8_t*)image.data(); top.buf=top.kpixels=ui.data()+3;
+    for (unsigned slot : {0u,2u}) for (unsigned filter : {0u,1u}) for (int dx : {-9,24}) {
+        gFilter=filter;
+        uint32_t wire[SWAP_SIZE/4]={};
+        wire[SWAP_SURFACE(slot)/4]=3; wire[SWAP_SURFACE(1)/4]=4;
+        int32_t src[]={2,3,63,100}, dst[]={dx,10,84,139};
+        memcpy(&wire[SWAP_SOURCE(slot)/4],src,sizeof(src));
+        memcpy(&wire[SWAP_DEST(slot)/4],dst,sizeof(dst));
+        MiniIOSurface *surfaces[SWAP_LAYERS]={}; surfaces[slot]=&base; surfaces[1]=&top;
+        for (unsigned pass=0; pass<2; ++pass) {
+            panel[pass].assign(W*H,pass?0x12345678:0xabcdef01);
+            mirror[pass].assign(30*165,pass?0x76543210:0xdeadcafe);
+            fb_pixel_mirror copy={mirror[pass].data(),11,8,30,165};
+            IOMobileFramebuffer fb;
+            fb.fSingleLayer=false; fb.fDiff=!pass; fb.fTestMirror=&copy;
+            fb.fPanelWidth=W; fb.fPanelHeight=H; fb.fWidth=uw; fb.fHeight=uh;
+            fb.fRowBytes=W*4; fb.fBase=(uint8_t*)panel[pass].data();
+            fb.fColumn=IONew(uint32_t,W); fb.fColumnWeight=IONew(uint16_t,W);
+            flip={}; flip.ready=true; flip.rows=H; gMockDpuActive=true;
+            uint32_t layers=0; MiniIOSurface *recorded=nullptr; bool cleared=false;
+            fb.showLayers((uint8_t*)wire,surfaces,2,false,&layers,&recorded,&cleared,nullptr);
+            assert(layers==((1u<<slot)|2u) && !cleared && recorded==(slot?nullptr:&base));
+            assert(!gMockDpuActive && flip.drew && fb.fRowSeq==2 && fb.fLastBufSeqAfter==2);
+            assert(fb.fLastBy0==0 && fb.fLastBy1==(int)H && fb.fTestMirrorValid);
+            assert(!pass || fb.fIslandRow[0]);
+            free(fb.fIslandRow[0]); free(fb.fBlendRow); free(fb.fColumn); free(fb.fColumnWeight);
+        }
+        assert(panel[0]==panel[1] && mirror[0]==mirror[1]);
+    }
+    gFilter=1;
+    puts("PASS: detached BGRA preserves clipped edges, HUD mirror and frame sequence");
+}
 
 /* Hide a control outside a detached BGRA surface. Both scanout buffers still contain the old UI. */
 static void check_detached_base(unsigned slot) {
@@ -314,6 +359,7 @@ static void check_detached_base(unsigned slot) {
         }
     }
     free(fb.fIsland.cover);
+    free(fb.fIslandRow[0]);
     free(fb.fBlendRow);
     free(fb.fColumnWeight);
     free(fb.fColumn);
@@ -411,6 +457,7 @@ static void fill_band(MiniIOSurface *s, uint32_t y0, uint32_t y1, uint32_t color
 }
 
 int main(void) {
+    check_bgra_pair();
 #if defined(__aarch64__) || defined(__x86_64__)
     {
         /* Two rounds of the four hash streams, then both the 64- and 32-bit tails. */
