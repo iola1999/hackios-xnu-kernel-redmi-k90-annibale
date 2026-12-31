@@ -580,6 +580,21 @@ ann_surface_plane(void *iosurface, unsigned long plane, const struct ann_texture
 		}
 		bpp = plane == 0 ? 1 : 2;
 		view_bpp = bpp;
+	} else if ((fourcc == '444f' || fourcc == '444v') && planes == 2) {
+		/* 8-bit 4:4:4 biplanar ('444f' full range, '444v' video range; AppleJPEG's output
+		 * for a 4:4:4 JPEG): plane 0 full-size Y (R8), plane 1 full-size CbCr (RG8).
+		 * Metal imports the pair as combined format 503 (rw_combined_yuv); individual
+		 * plane views are bound as plain R8Unorm/RG8Unorm. */
+		unsigned pf = want->pixel_format;
+		bool native_p0 = plane == 0 && (pf == 10 || pf == 12 || pf == 13 || pf == 14);
+		bool native_p1 = plane == 1 && (pf == 30 || pf == 32 || pf == 33 || pf == 34);
+		if (!native_p0 && !native_p1) {
+			ann_say(why, why_size, "4:4:4 YUV plane %lu requires Metal format %u; requested %u",
+			    plane, plane == 0 ? 10u : 30u, pf);
+			return -1;
+		}
+		bpp = plane == 0 ? 1 : 2;
+		view_bpp = bpp;
 	} else if ((fourcc == 'x420' || fourcc == 'xf20' || fourcc == 'x422' || fourcc == 'xf22') && planes == 2) {
 		unsigned pf = want->pixel_format;
 		/* 576/578 are R10Unorm_X6/RG10Unorm_X12, what LumaChromaImage binds the planes of 'x420'/'xf20' as. */
