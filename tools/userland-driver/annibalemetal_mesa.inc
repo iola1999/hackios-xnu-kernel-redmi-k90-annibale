@@ -34,6 +34,7 @@ static struct {
 	void (*texture_dump)(struct rwa_texture *);
 	__typeof__(&rwa_buffer_set_mirror) buffer_set_mirror;
 	__typeof__(&rwa_buffer_from_memory) buffer_from_memory;
+	__typeof__(&rwa_buffer_detach_source) buffer_detach_source;
 	__typeof__(&rwa_buffer_from_surface) buffer_from_surface;
 	struct rwa_fence *(*fence_take)(struct rwa_device *);
 	int (*fence_wait)(struct rwa_device *, struct rwa_fence *);
@@ -159,6 +160,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_dump = dlsym(mesa.handle, "rwa_texture_dump");
 	*(void **)&mesa.buffer_set_mirror = dlsym(mesa.handle, "rwa_buffer_set_mirror");
 	*(void **)&mesa.buffer_from_memory = dlsym(mesa.handle, "rwa_buffer_from_memory");
+	*(void **)&mesa.buffer_detach_source = dlsym(mesa.handle, "rwa_buffer_detach_source");
 	*(void **)&mesa.buffer_from_surface = dlsym(mesa.handle, "rwa_buffer_from_surface");
 	*(void **)&mesa.fence_take = dlsym(mesa.handle, "rwa_fence_take");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");

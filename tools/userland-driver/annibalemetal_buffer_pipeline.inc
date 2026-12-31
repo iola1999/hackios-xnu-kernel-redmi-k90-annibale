@@ -196,6 +196,12 @@
 			 (unsigned long long)dealloc_n, getpid(), self, _mesa, (void *)self->_contents,
 			 _callerBytes, (unsigned long)self->_length);
 	}
+	/* Unlink buffer-backed texture wrappers and clear the caller map BEFORE running
+	 * _callerDeallocator (which frees caller pages). Previously the deallocator freed the
+	 * pages while refresh entries still held source->map, so the next -commit crashed in
+	 * buffer_texture_upload / rows_hash on the unmapped malloc gap. */
+	if (_mesa != NULL && mesa.buffer_detach_source != NULL)
+		mesa.buffer_detach_source(_mesa);
 	if (_mesa != NULL && mesa.buffer_set_mirror != NULL) mesa.buffer_set_mirror(_mesa, NULL);
 	if (_callerDeallocator != NULL) {
 		void (^block)(void *, NSUInteger) = _callerDeallocator;
