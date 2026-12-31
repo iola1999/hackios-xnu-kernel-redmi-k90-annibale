@@ -15,6 +15,84 @@
 }
 @end
 
+
+/*
+ * Whether this surface has been imported before. A video arrives as a small pool of buffers that
+ * cycles at frame rate, so a surface seen twice is one whose contents change: those are imported at
+ * full size, which is also what happened before the averaging existed. A still picture is imported
+ * once -- measured over a minute of scrolling, one import in sixty-four repeated -- so it stays
+ * averaged for as long as the layer lives.
+ */
+#define RW_SURFACE_RING 128
+
+static struct {
+	uint32_t id[RW_SURFACE_RING];
+	unsigned at;
+} rw_surface_ring;
+
+static uint32_t
+rw_surface_id(void *surface)
+{
+	static uint32_t (*get_id)(void *);
+
+	if (get_id == NULL)
+		get_id = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+	return (get_id != NULL && surface != NULL) ? get_id(surface) : 0;
+}
+
+static bool
+rw_surface_is_hot(void *surface)
+{
+	uint32_t id = rw_surface_id(surface);
+
+	if (id == 0)
+		return false;
+	for (unsigned i = 0; i < RW_SURFACE_RING; i++) {
+		if (rw_surface_ring.id[i] == id)
+			return true;
+	}
+	return false;
+}
+
+static void
+rw_surface_note(void *surface)
+{
+	uint32_t id = rw_surface_id(surface);
+
+	if (id == 0)
+		return;
+	for (unsigned i = 0; i < RW_SURFACE_RING; i++) {
+		if (rw_surface_ring.id[i] == id)
+			return;
+	}
+	rw_surface_ring.id[rw_surface_ring.at] = id;
+	rw_surface_ring.at = (rw_surface_ring.at + 1) % RW_SURFACE_RING;
+}
+
+/* A 2x2 box average of one plane, written into a buffer half its width and height. */
+static void
+rw_downsample_plane(const uint8_t *src, size_t src_stride, unsigned sw, unsigned sh,
+		unsigned bpp, uint8_t *dst, size_t dst_stride)
+{
+	unsigned dw = (sw + 1) / 2, dh = (sh + 1) / 2;
+
+	for (unsigned y = 0; y < dh; y++) {
+		unsigned y0 = 2 * y, y1 = (y0 + 1 < sh) ? y0 + 1 : y0;
+		const uint8_t *r0 = src + (size_t)y0 * src_stride;
+		const uint8_t *r1 = src + (size_t)y1 * src_stride;
+		uint8_t *row = dst + (size_t)y * dst_stride;
+
+		for (unsigned x = 0; x < dw; x++) {
+			unsigned x0 = 2 * x, x1 = (x0 + 1 < sw) ? x0 + 1 : x0;
+
+			for (unsigned c = 0; c < bpp; c++) {
+				row[x * bpp + c] = (uint8_t)((r0[x0 * bpp + c] + r0[x1 * bpp + c] +
+				    r1[x0 * bpp + c] + r1[x1 * bpp + c] + 2) >> 2);
+			}
+		}
+	}
+}
+
 static id
 rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surface,
 		NSUInteger plane, const struct rwa_texture_shape *shape)
@@ -71,61 +149,78 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 	 * pointer, so a half-width texture reads the left half of every row and stretches it, which
 	 * showed up as a magenta half-image. The average below is what "half size" means.
 	 */
+	bool is420 = (format == 0x34323076 || format == 0x34323066);
+	bool hot = rw_surface_is_hot(surface);
+	/*
+	 * 4:4:4 (the screenshots AppleJPEG hands over) is always averaged down. 4:2:0 is too, when it
+	 * is a still picture: measured over a minute of scrolling, the feed's pictures arrive as 22
+	 * 4:2:0 imports and one import in sixty-four repeats, while a surface imported twice is a
+	 * video buffer cycling through its pool. Those stay full size, so a video plays exactly as it
+	 * did before this existed.
+	 */
+	bool pack = yuv444 || (is420 && !ten_bit && shape->width >= 256 && shape->height >= 256 &&
+	    !hot);
+
 	id planes[2] = { nil, nil };
-	if (yuv444) {
+	if (pack) {
 		void *(*plane_base)(void *, size_t) =
 		    dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
 		size_t (*plane_row)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
-		unsigned hw = (shape->width + 1) / 2, hh = (shape->height + 1) / 2;
-		const uint8_t *src_y = plane_base ? (const uint8_t *)plane_base(surface, 0) : NULL;
-		const uint8_t *src_c = plane_base ? (const uint8_t *)plane_base(surface, 1) : NULL;
-		size_t stride_y = plane_row ? plane_row(surface, 0) : 0;
-		size_t stride_c = plane_row ? plane_row(surface, 1) : 0;
-		uint8_t *dst_y = src_y && hw && hh ? malloc((size_t)hw * hh) : NULL;
-		uint8_t *dst_c = src_c ? malloc((size_t)hw * hh * 2) : NULL;
-		if (!dst_y || !dst_c) {
-			free(dst_y);
-			free(dst_c);
-			rw_print("combined 4:4:4: no memory for the half-size planes\n");
+		/* Luma arrives full size and chroma half size in 4:2:0 (full size in 4:4:4); each
+		 * plane is halved again, so a layer touches a quarter of the pixels it used to. */
+		unsigned sw[2], sh[2], dw[2], dh[2];
+		const uint8_t *src[2];
+		size_t stride[2];
+		uint8_t *dst[2];
+
+		sw[0] = shape->width;
+		sh[0] = shape->height;
+		sw[1] = yuv444 ? shape->width : (shape->width + 1) / 2;
+		sh[1] = yuv444 ? shape->height : (shape->height + 1) / 2;
+		for (unsigned p = 0; p < 2; p++) {
+			dw[p] = (sw[p] + 1) / 2;
+			dh[p] = (sh[p] + 1) / 2;
+			src[p] = plane_base ? (const uint8_t *)plane_base(surface, p) : NULL;
+			stride[p] = plane_row ? plane_row(surface, p) : 0;
+			dst[p] = src[p] ? malloc((size_t)dw[p] * dh[p] * (p ? 2 : 1)) : NULL;
+		}
+		if (!dst[0] || !dst[1]) {
+			free(dst[0]);
+			free(dst[1]);
+			rw_print("combined YUV: no memory for the half-size planes\n");
 			return nil;
 		}
-		for (unsigned y = 0; y < hh; y++) {
-			unsigned y0 = 2 * y, y1 = (2 * y + 1 < shape->height) ? 2 * y + 1 : 2 * y;
-			const uint8_t *r0 = src_y + (size_t)y0 * stride_y;
-			const uint8_t *r1 = src_y + (size_t)y1 * stride_y;
-			const uint8_t *c0 = src_c + (size_t)y0 * stride_c;
-			const uint8_t *c1 = src_c + (size_t)y1 * stride_c;
-			uint8_t *row_y = dst_y + (size_t)y * hw;
-			uint8_t *row_c = dst_c + (size_t)y * hw * 2;
-			for (unsigned x = 0; x < hw; x++) {
-				unsigned x0 = 2 * x, x1 = (2 * x + 1 < shape->width) ? 2 * x + 1 : 2 * x;
-				row_y[x] = (uint8_t)((r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2) >> 2);
-				row_c[2 * x] = (uint8_t)((c0[2 * x0] + c0[2 * x1] + c1[2 * x0] +
-				                          c1[2 * x1] + 2) >> 2);
-				row_c[2 * x + 1] = (uint8_t)((c0[2 * x0 + 1] + c0[2 * x1 + 1] +
-				                              c1[2 * x0 + 1] + c1[2 * x1 + 1] + 2) >> 2);
-			}
-		}
+		rw_downsample_plane(src[0], stride[0], sw[0], sh[0], 1, dst[0], dw[0]);
+		rw_downsample_plane(src[1], stride[1], sw[1], sh[1], 2, dst[1], (size_t)dw[1] * 2);
 		for (unsigned p = 0; p < 2; p++) {
 			MTLTextureDescriptor *part = [d copy];
 			part.pixelFormat = p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
-			part.width = hw;
-			part.height = hh;
+			part.width = dw[p];
+			part.height = dh[p];
 			part.usage = MTLTextureUsageShaderRead;
 			planes[p] = [device newTextureWithDescriptor:part];
 			[part release];
 			if (!planes[p]) break;
-			[planes[p] replaceRegion:MTLRegionMake2D(0, 0, hw, hh) mipmapLevel:0
-			               withBytes:(p ? dst_c : dst_y) bytesPerRow:(NSUInteger)(p ? hw * 2 : hw)];
+			[planes[p] replaceRegion:MTLRegionMake2D(0, 0, dw[p], dh[p]) mipmapLevel:0
+			               withBytes:dst[p] bytesPerRow:(NSUInteger)(p ? dw[p] * 2 : dw[p])];
 		}
-		free(dst_y);
-		free(dst_c);
+		free(dst[0]);
+		free(dst[1]);
 		if (!planes[0] || !planes[1]) {
 			[planes[0] release];
 			return nil;
 		}
+		if (!yuv444) {
+			/* First few 4:2:0 pictures say what was halved, so a wrong size shows up as a log
+			 * line rather than as a soft picture somebody has to notice. */
+			static unsigned said420;
+			if (said420 < 8) {
+				rw_print("combined 4:2:0 half %ux%u (from %ux%u) #%u\n", dw[0], dh[0],
+				    shape->width, shape->height, said420++);
+			}
+		}
 	}
-	for (unsigned p = 0; !yuv444 && p < 2; p++) {
+	for (unsigned p = 0; !pack && p < 2; p++) {
 		MTLTextureDescriptor *part = [d copy];
 		part.pixelFormat = ten_bit ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
 		                           : (p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
@@ -136,9 +231,10 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 		[part release];
 		if (!planes[p]) {
 			[planes[0] release];
-			return nil;
+					return nil;
 		}
 	}
+	rw_surface_note(surface);
 	bool full_range = (format == 0x34323066 || format == 0x78663230 || format == 0x34343466);
 	struct rwa_texture *combined = mesa.texture_combine_yuv([planes[0] mesaTexture],
 		[planes[1] mesaTexture], full_range, matrix, why, sizeof(why));
