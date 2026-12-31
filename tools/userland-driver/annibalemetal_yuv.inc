@@ -61,13 +61,76 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 		matrix = 6;
 	else if (matrix == 10)
 		matrix = 9;
+	/*
+	 * A 4:4:4 layer is imported at half size, averaged down on the processor as it is imported.
+	 * The compositor samples the texture with normalised coordinates and filters it up, so the
+	 * picture is a little softer while the pixels a layer touches drop to a quarter: this feed's
+	 * frame time follows the pixels it fills (160 layers cost 30 ms a frame at full size).
+	 *
+	 * A smaller descriptor over the same IOSurface would NOT do this -- the import maps rows by
+	 * pointer, so a half-width texture reads the left half of every row and stretches it, which
+	 * showed up as a magenta half-image. The average below is what "half size" means.
+	 */
 	id planes[2] = { nil, nil };
-	for (unsigned p = 0; p < 2; p++) {
+	if (yuv444) {
+		void *(*plane_base)(void *, size_t) =
+		    dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		size_t (*plane_row)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		unsigned hw = (shape->width + 1) / 2, hh = (shape->height + 1) / 2;
+		const uint8_t *src_y = plane_base ? (const uint8_t *)plane_base(surface, 0) : NULL;
+		const uint8_t *src_c = plane_base ? (const uint8_t *)plane_base(surface, 1) : NULL;
+		size_t stride_y = plane_row ? plane_row(surface, 0) : 0;
+		size_t stride_c = plane_row ? plane_row(surface, 1) : 0;
+		uint8_t *dst_y = src_y && hw && hh ? malloc((size_t)hw * hh) : NULL;
+		uint8_t *dst_c = src_c ? malloc((size_t)hw * hh * 2) : NULL;
+		if (!dst_y || !dst_c) {
+			free(dst_y);
+			free(dst_c);
+			rw_print("combined 4:4:4: no memory for the half-size planes\n");
+			return nil;
+		}
+		for (unsigned y = 0; y < hh; y++) {
+			unsigned y0 = 2 * y, y1 = (2 * y + 1 < shape->height) ? 2 * y + 1 : 2 * y;
+			const uint8_t *r0 = src_y + (size_t)y0 * stride_y;
+			const uint8_t *r1 = src_y + (size_t)y1 * stride_y;
+			const uint8_t *c0 = src_c + (size_t)y0 * stride_c;
+			const uint8_t *c1 = src_c + (size_t)y1 * stride_c;
+			uint8_t *row_y = dst_y + (size_t)y * hw;
+			uint8_t *row_c = dst_c + (size_t)y * hw * 2;
+			for (unsigned x = 0; x < hw; x++) {
+				unsigned x0 = 2 * x, x1 = (2 * x + 1 < shape->width) ? 2 * x + 1 : 2 * x;
+				row_y[x] = (uint8_t)((r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2) >> 2);
+				row_c[2 * x] = (uint8_t)((c0[2 * x0] + c0[2 * x1] + c1[2 * x0] +
+				                          c1[2 * x1] + 2) >> 2);
+				row_c[2 * x + 1] = (uint8_t)((c0[2 * x0 + 1] + c0[2 * x1 + 1] +
+				                              c1[2 * x0 + 1] + c1[2 * x1 + 1] + 2) >> 2);
+			}
+		}
+		for (unsigned p = 0; p < 2; p++) {
+			MTLTextureDescriptor *part = [d copy];
+			part.pixelFormat = p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
+			part.width = hw;
+			part.height = hh;
+			part.usage = MTLTextureUsageShaderRead;
+			planes[p] = [device newTextureWithDescriptor:part];
+			[part release];
+			if (!planes[p]) break;
+			[planes[p] replaceRegion:MTLRegionMake2D(0, 0, hw, hh) mipmapLevel:0
+			               withBytes:(p ? dst_c : dst_y) bytesPerRow:(NSUInteger)(p ? hw * 2 : hw)];
+		}
+		free(dst_y);
+		free(dst_c);
+		if (!planes[0] || !planes[1]) {
+			[planes[0] release];
+			return nil;
+		}
+	}
+	for (unsigned p = 0; !yuv444 && p < 2; p++) {
 		MTLTextureDescriptor *part = [d copy];
 		part.pixelFormat = ten_bit ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
 		                           : (p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
-		part.width = (p && !yuv444) ? (shape->width + 1) / 2 : shape->width;
-		part.height = (p && !yuv444) ? (shape->height + 1) / 2 : shape->height;
+		part.width = p ? (shape->width + 1) / 2 : shape->width;
+		part.height = p ? (shape->height + 1) / 2 : shape->height;
 		part.usage = MTLTextureUsageShaderRead;
 		planes[p] = [device newTextureWithDescriptor:part iosurface:surface plane:p];
 		[part release];
