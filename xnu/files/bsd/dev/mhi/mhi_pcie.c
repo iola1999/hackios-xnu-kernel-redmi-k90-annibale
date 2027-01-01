@@ -980,10 +980,20 @@ mhi_pcie_pause(const char *what)
 
 /* ---- step 10: the card, for the driver (annibale_lx.c) ------------------------------------------------- */
 
+/* Set while something upstream knows the endpoint is being reset: reading LINKCTRLSTATUS then takes
+ * a synchronous external abort, so the probe answers from state and leaves the BAR alone. */
+static bool link_suspect;
+
+void
+mhi_pcie_link_suspect(bool suspect)
+{
+	link_suspect = suspect;
+}
+
 bool
 mhi_pcie_link_active(void)
 {
-	if (!pcie_regs_readable(false, true)) {
+	if (link_suspect || !pcie_regs_readable(false, true)) {
 		return false;
 	}
 	uint32_t status = rd(dm_core + PCIE20_LINKCTRLSTATUS);

@@ -884,12 +884,25 @@ annibale_ipa_modem_stop_locked(bool q6)
 	return rc;
 }
 
+extern void annibale_qrtr_peer_gone(bool gone);
+extern void mhi_pcie_link_suspect(bool suspect);
+
 int
 annibale_ipa_modem_ssr_stop(void)
 {
+	/*
+	 * The modem has died. Two things in the teardown below reach for it anyway: qrtr_close sends a
+	 * goodbye packet to every peer, and that send probes the PCIe link, whose register window has
+	 * stopped answering -- a synchronous external abort, panicked on 2027-01-01 08:36:52. Say
+	 * nothing to a dead peer and do not touch its link while this runs.
+	 */
+	annibale_qrtr_peer_gone(true);
+	mhi_pcie_link_suspect(true);
 	lck_mtx_lock(&ipa_bringup_lock);
 	int rc = annibale_ipa_modem_stop_locked(annibale_ipa_q6_halt_enabled());
 	lck_mtx_unlock(&ipa_bringup_lock);
+	mhi_pcie_link_suspect(false);
+	annibale_qrtr_peer_gone(false);
 	return rc;
 }
 

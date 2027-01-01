@@ -106,6 +106,22 @@ static int (*qrtr_find_send(uint32_t to_node))(const void *data, uint32_t length
 	return fn;
 }
 
+/*
+ * The modem is gone: a control packet sent to it only walks into a link that is being reset, and
+ * probing that link reads a register window that has stopped answering (measured: a synchronous
+ * external abort in mhi_pcie_link_active, from qrtr_close's goodbye packets during SSR). Set while a
+ * subsystem restart tears the link down; every send in that window is dropped instead.
+ */
+static bool qrtr_peer_gone;
+
+void
+annibale_qrtr_peer_gone(bool gone)
+{
+	lck_mtx_lock(&qrtr_lock);
+	qrtr_peer_gone = gone;
+	lck_mtx_unlock(&qrtr_lock);
+}
+
 /* One datagram out, of any type. */
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
@@ -117,6 +133,9 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 
 	if (length == 0 || length > ANNIBALE_QRTR_MAX) {
 		return EMSGSIZE;
+	}
+	if (__atomic_load_n(&qrtr_peer_gone, __ATOMIC_ACQUIRE)) {
+		return ENOTCONN;
 	}
 	packet = kalloc_data(sizeof(*packet) + padded, Z_WAITOK | Z_ZERO);
 	if (packet == NULL) {
