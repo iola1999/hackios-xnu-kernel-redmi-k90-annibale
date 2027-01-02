@@ -523,11 +523,17 @@ lx_os_net_link(int up)
 }
 
 void
-lx_os_net_input(const unsigned char *frame, unsigned long length)
+lx_os_net_input_csum(const unsigned char *frame, unsigned long length, int csum_ok)
 {
 	if (lx_link_attached && length <= ANNIBALE_NET_FRAME_MAX) {
-		annibale_net_input(frame, length);
+		annibale_net_input_csum(frame, length, csum_ok != 0);
 	}
+}
+
+void
+lx_os_net_input(const unsigned char *frame, unsigned long length)
+{
+	lx_os_net_input_csum(frame, length, 0);
 }
 
 /* ---- the radio's interrupts ------------------------------------------------------------------------------- */

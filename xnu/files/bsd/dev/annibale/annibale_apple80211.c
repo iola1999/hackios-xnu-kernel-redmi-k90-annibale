@@ -893,6 +893,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return 0;
 	}
 	case 25:
+		return request->req_val != 0 ? EOPNOTSUPP : 0;
 	case 51:
 	case 87:
 	case 383:

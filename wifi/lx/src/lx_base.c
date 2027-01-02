@@ -937,8 +937,71 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 		lx_os_lock();
 		pool_release_locked((uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT));
 		lx_os_unlock();
+	} else if (skb->head != NULL) {
+		lkpi_kfree(skb->head);
 	}
 	lkpi_kfree(skb->m);
+}
+
+/*
+ * Expand linear skb headroom/tailroom for multi-buffer RX MSDU coalescing and
+ * 802.11 fragment reassembly. Stays in-place inside the SMMU-mapped POOL_SLOT
+ * whenever nhead == 0 and total capacity fits in 4096 B (required for REO
+ * defrag reinjection); larger post-DMA coalesced MSDUs move to lkpi_kmalloc().
+ */
+#define LX_SKB_EXPAND_MAX	16384u
+
+int
+lx_pskb_expand_head(struct sk_buff *skb, int nhead, int ntail, gfp_t gfp)
+{
+	size_t head_off, tail_off, old_cap, new_cap;
+	uint8_t *old_head, *buf;
+
+	if (skb == NULL || nhead < 0 || ntail < 0) {
+		return (-EINVAL);
+	}
+	old_head = skb->head;
+	head_off = (size_t)(skb->data - old_head);
+	tail_off = (size_t)(skb->tail - old_head);
+	old_cap = (size_t)(skb->end - old_head);
+	if ((size_t)nhead > LX_SKB_EXPAND_MAX || (size_t)ntail > LX_SKB_EXPAND_MAX ||
+	    old_cap + (size_t)nhead + (size_t)ntail > LX_SKB_EXPAND_MAX) {
+		return (-ENOMEM);
+	}
+	new_cap = old_cap + (size_t)nhead + (size_t)ntail;
+	if (nhead == 0 && in_pool(old_head, 1) && old_head >= pool.memory + POOL_RINGS &&
+	    new_cap <= POOL_SLOT) {
+		skb->end = old_head + new_cap;
+		skb->truesize += (uint32_t)ntail;
+		return (0);
+	}
+	buf = lkpi_kmalloc(new_cap, gfp);
+	if (buf == NULL) {
+		return (-ENOMEM);
+	}
+	memcpy(buf + nhead, old_head, tail_off);
+	skb->head = buf;
+	skb->data = buf + nhead + head_off;
+	skb->tail = buf + nhead + tail_off;
+	skb->end = buf + new_cap;
+	skb->truesize = (uint32_t)new_cap;
+	if (skb->mac_header != 0) {
+		skb->mac_header += (uint16_t)nhead;
+	}
+	if (skb->l3hdroff != 0) {
+		skb->l3hdroff += (uint16_t)nhead;
+	}
+	if (skb->l4hdroff != 0) {
+		skb->l4hdroff += (uint16_t)nhead;
+	}
+	if (in_pool(old_head, 1) && old_head >= pool.memory + POOL_RINGS) {
+		lx_os_lock();
+		pool_release_locked((uint32_t)((old_head - (pool.memory + POOL_RINGS)) / POOL_SLOT));
+		lx_os_unlock();
+	} else if (old_head != NULL) {
+		lkpi_kfree(old_head);
+	}
+	return (0);
 }
 
 /* A copy of a buffer: its data and its control block, in a slot of its own. */

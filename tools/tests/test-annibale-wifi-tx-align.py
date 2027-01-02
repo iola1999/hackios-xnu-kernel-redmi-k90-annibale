@@ -19,14 +19,18 @@ def section(text: str, start: str, end: str) -> str:
 
 
 reserve_fn = section(LX_H, "#define LX_TX_DMA_ALIGN", "/* frames to send:")
+frame_aligned_fn = section(LX_C, "struct sk_buff *\nlx_frame_new_aligned(", "struct sk_buff *\nlx_frame_new(")
+eth_send_fn = section(LX_C, "bool\nlx_ethernet_send(", "/*\n * An 802.11 data frame")
 station_up_fn = section(LX_C, "int\nlx_station_up(", "void\nlx_station_down(")
 scan_wait_body = section(LX_C, "\tif (ret == 0) {\n\t\tbool aborted = false;", "\treturn (ret != 0 ? -ret")
 queue_tx_src = section(ANNIBALE_LX, "#define LX_QUEUE", "static struct annibale_net_link")
 
 # Verify structural wiring in source files.
 assert "lx_frame_new_aligned(" in LX_C
+assert "header + sizeof(llc_snap) + length - 12" in LX_C
 assert "!ethernet && qos ? 2u : 0u" in LX_C
 assert "lx_pci_wake_rings_tx();" in LX_C
+assert "hw->conf.dynamic_ps_timeout = 200;" in LX_C
 assert "radio->ops->stop(hw, false);" in station_up_fn
 assert "kfree(radio->vif_memory);" in station_up_fn
 assert "if (((rx_map >> 2) & 3u) != 3u && sta->deflink.rx_nss < 2)" in LX_JOIN
@@ -45,17 +49,22 @@ HARNESS = r'''
 
 ''' + reserve_fn + r'''
 
-/* --- Minimal mocks for lx_station_up() rollback test --- */
+/* --- Minimal mocks for lx_station_up() rollback and lx_ethernet_send() tests --- */
 #define ETH_ALEN 6
 #define GFP_KERNEL 0
+#define NL80211_BAND_2GHZ 0
+#define NL80211_BAND_5GHZ 1
 #define NL80211_IFTYPE_STATION 2
 #define IEEE80211_OFFLOAD_ENCAP_ENABLED 1
 #define IEEE80211_OFFLOAD_DECAP_ENABLED 2
+#define IEEE80211_TX_CTL_HW_80211_ENCAP 0x10
 #define SUPPORTS_TX_ENCAP_OFFLOAD 1
 #define SUPPORTS_RX_DECAP_OFFLOAD 2
+#define NET_SKB_PAD 128u
+#define POOL_SLOT 4096u
 #define roundup2(x, y) (((x) + ((y) - 1)) & ~((uintptr_t)(y) - 1))
 
-static unsigned alloc_live, start_calls, stop_calls, add_calls;
+static unsigned alloc_live, start_calls, stop_calls, add_calls, tx_ring_wakes;
 static int stub_start_rc, stub_add_rc;
 
 struct mutex { int held; };
@@ -70,6 +79,51 @@ struct ieee80211_vif {
     struct ieee80211_bss_conf bss_conf;
     struct ieee80211_bss_conf *link_conf[1];
 };
+struct ieee80211_sta { bool wme; };
+struct ieee80211_key_conf { int cipher; };
+struct ieee80211_chanctx_conf { struct { struct { int band; } *chan; } def; };
+struct ieee80211_tx_info {
+    unsigned flags;
+    int band;
+    struct {
+        struct ieee80211_vif *vif;
+        struct ieee80211_key_conf *hw_key;
+    } control;
+};
+struct sk_buff {
+    _Alignas(128) uint8_t slot[POOL_SLOT];
+    uint8_t *head, *data, *tail, *end;
+    unsigned len, priority;
+    struct ieee80211_tx_info cb;
+};
+static struct sk_buff mock_tx_skb;
+static struct sk_buff *last_sent_skb;
+static struct sk_buff *dev_alloc_skb(size_t size) {
+    assert(size + NET_SKB_PAD <= POOL_SLOT);
+    memset(&mock_tx_skb, 0xa5, sizeof(mock_tx_skb));
+    mock_tx_skb.head = mock_tx_skb.data = mock_tx_skb.tail = mock_tx_skb.slot;
+    mock_tx_skb.end = mock_tx_skb.head + size + NET_SKB_PAD;
+    mock_tx_skb.len = 0;
+    mock_tx_skb.priority = 0;
+    memset(&mock_tx_skb.cb, 0, sizeof(mock_tx_skb.cb));
+    mock_tx_skb.data += NET_SKB_PAD;
+    mock_tx_skb.tail += NET_SKB_PAD;
+    return &mock_tx_skb;
+}
+static void skb_reserve(struct sk_buff *s, unsigned n) {
+    assert(s->data + n <= s->end);
+    s->data += n;
+    s->tail += n;
+}
+static uint8_t *skb_put(struct sk_buff *s, unsigned n) {
+    uint8_t *p = s->tail;
+    assert(s->tail + n <= s->end);
+    s->tail += n;
+    s->len += n;
+    return p;
+}
+static struct ieee80211_tx_info *IEEE80211_SKB_CB(struct sk_buff *s) { return &s->cb; }
+
 struct ieee80211_ops {
     int (*start)(struct ieee80211_hw *);
     void (*stop)(struct ieee80211_hw *, bool);
@@ -79,9 +133,17 @@ struct lx_radio {
     struct ieee80211_hw hw;
     const struct ieee80211_ops *ops;
     struct ieee80211_vif *vif;
+    struct ieee80211_sta *sta;
+    struct ieee80211_chanctx_conf *channel;
+    struct ieee80211_key_conf *pairwise_key;
+    struct { uint8_t address[ETH_ALEN]; } target;
     void *vif_memory;
     bool started;
+    unsigned sent, sent_lost;
 };
+
+static void lx_frame_send(struct lx_radio *r, struct sk_buff *skb) { (void)r; last_sent_skb = skb; }
+static void lx_pci_wake_rings_tx(void) { tx_ring_wakes++; }
 
 static const uint8_t no_network[ETH_ALEN] = { 0 };
 static bool is_zero_ether_addr(const uint8_t *a) {
@@ -98,7 +160,7 @@ static int op_start(struct ieee80211_hw *hw) { (void)hw; start_calls++; return s
 static void op_stop(struct ieee80211_hw *hw, bool susp) { (void)hw; (void)susp; stop_calls++; }
 static int op_add(struct ieee80211_hw *hw, struct ieee80211_vif *v) { (void)hw; (void)v; add_calls++; return stub_add_rc; }
 
-''' + station_up_fn + r'''
+''' + frame_aligned_fn + eth_send_fn + station_up_fn + r'''
 
 /* --- Minimal harness for lx_scan() early hardware cancel on power-off --- */
 static unsigned long long mock_ns;
@@ -239,7 +301,48 @@ int main(void) {
     assert(run_lx_scan_wait(&sr, NULL) == 0);
     assert(scan_sleep_ticks == 2 && cancel_hw_calls == 0 && country_follow_calls == 1 && alloc_live == 0);
 
-    printf("Wi-Fi TX align, station_up rollback, scan abort, and conditional queue wakeup passed\n");
+    /* 5. lx_ethernet_send() exact Native Wi-Fi QoS + LLC/SNAP length across 1512/1513/1514 B (#116 boundary). */
+    struct ieee80211_vif tx_vif = {
+        .type = NL80211_IFTYPE_STATION,
+        .addr = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 },
+        .offload_flags = 0,
+    };
+    struct ieee80211_sta tx_sta = { .wme = true };
+    struct ieee80211_key_conf tx_key = { .cipher = 1 };
+    struct lx_radio tx_radio = {
+        .vif = &tx_vif,
+        .sta = &tx_sta,
+        .pairwise_key = &tx_key,
+        .target = { .address = { 0x10, 0xaa, 0xbb, 0xcc, 0xdd, 0xee } },
+    };
+    uint8_t eth_frame[1514];
+    for (unsigned i = 0; i < sizeof(eth_frame); i++) {
+        eth_frame[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+    }
+    memcpy(eth_frame, "\xaa\xbb\xcc\xdd\xee\xff\x02\x11\x22\x33\x44\x55\x08\x00", 14);
+    for (unsigned eth_len = 1512; eth_len <= 1514; eth_len++) {
+        last_sent_skb = NULL;
+        assert(lx_ethernet_send(&tx_radio, eth_frame, eth_len));
+        assert(last_sent_skb != NULL);
+        /* 26 B QoS 802.11 + 6 B LLC/SNAP + (eth_len - 12) B = eth_len + 20 B -> decaps to exact eth_len at AP. */
+        assert(last_sent_skb->len == 26u + 6u + (eth_len - 12u));
+        assert((((uintptr_t)last_sent_skb->data + 2u) & 127u) == 0u);
+        assert(last_sent_skb->data[0] == 0x88 && last_sent_skb->data[1] == 0x41);
+        assert(memcmp(last_sent_skb->data + 26, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8) == 0);
+        assert(memcmp(last_sent_skb->data + 34, eth_frame + 14, eth_len - 14) == 0);
+    }
+    /* EAPOL (0x888e) sets QoS TID 7; non-QoS uses 24-byte 802.11 header; encap offload keeps Ethernet length. */
+    eth_frame[12] = 0x88; eth_frame[13] = 0x8e;
+    assert(lx_ethernet_send(&tx_radio, eth_frame, 113));
+    assert(last_sent_skb->priority == 7 && last_sent_skb->data[24] == 7 && last_sent_skb->len == 26u + 6u + 101u);
+    tx_sta.wme = false;
+    assert(lx_ethernet_send(&tx_radio, eth_frame, 1514));
+    assert(last_sent_skb->len == 24u + 6u + (1514u - 12u) && (((uintptr_t)last_sent_skb->data) & 127u) == 0u);
+    tx_vif.offload_flags = IEEE80211_OFFLOAD_ENCAP_ENABLED;
+    assert(lx_ethernet_send(&tx_radio, eth_frame, 1514));
+    assert(last_sent_skb->len == 1514u && (last_sent_skb->cb.flags & IEEE80211_TX_CTL_HW_80211_ENCAP) != 0);
+
+    printf("Wi-Fi TX align, station_up rollback, scan abort, queue wakeup, and 1512..1514B Native Wi-Fi TX passed\n");
     return 0;
 }
 '''
@@ -286,4 +389,13 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["clang", "-std=gnu11", "-Wno-unused-function", str(msrc3), "-o", str(mexe3)], check=True)
     assert subprocess.run([str(mexe3)], capture_output=True).returncode != 0, "mutation 3 unexpectedly passed"
 
-print("ALL Wi-Fi TX align / station_up / scan abort / queue wakeup tests and 3/3 mutations passed")
+    # Mutation 4: restoring +2 trailing bytes (header + 8 + length - 12) must fail (#116 1447B stall regression).
+    mut4 = HARNESS.replace("header + sizeof(llc_snap) + length - 12", "header + 8 + length - 12", 1)
+    assert mut4 != HARNESS
+    msrc4 = Path(tmp) / "mut4.c"
+    mexe4 = Path(tmp) / "mut4"
+    msrc4.write_text(mut4)
+    subprocess.run(["clang", "-std=gnu11", "-Wno-unused-function", str(msrc4), "-o", str(mexe4)], check=True)
+    assert subprocess.run([str(mexe4)], capture_output=True).returncode != 0, "mutation 4 unexpectedly passed"
+
+print("ALL Wi-Fi TX align / 1512..1514B Native Wi-Fi TX / station_up / scan abort / queue wakeup tests and 4/4 mutations passed")

@@ -240,6 +240,7 @@ static unsigned long long lx_os_nanoseconds(void) { return 1000000000ULL; }
 static void lx_pause_ms(unsigned ms) { (void)ms; }
 static void lx_os_net_link(int up) { if (up) link_up_calls++; else link_down_calls++; }
 static void lx_os_net_input(const uint8_t *data, unsigned len) { (void)data; (void)len; net_input_calls++; }
+#define lx_net_deliver_skb(skb) lx_os_net_input((skb)->data, (skb)->len)
 static int lx_station_up(struct lx_radio *r) { (void)r; return 0; }
 static int lx_scan(struct lx_radio *r, const uint8_t *n, unsigned l, bool p, const void *w) { (void)r; (void)n; (void)l; (void)p; (void)w; return 0; }
 static void lx_wpa_pmk(const uint8_t *p, unsigned pl, const uint8_t *s, unsigned sl, uint8_t *out) {

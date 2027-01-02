@@ -43,6 +43,7 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include "annibale_awdl_services.h"
+#include "annibale_net_csum.h"
 
 extern void AnnibaleWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/AnnibaleWLAN.cpp */
 
@@ -528,10 +529,11 @@ net_output(ifnet_t ifp, mbuf_t packet)
 
 /* A frame has arrived. */
 static bool
-net_input(ifnet_t ifp, const uint8_t *frame, size_t length)
+net_input(ifnet_t ifp, const uint8_t *frame, size_t length, bool hw_csum_ok)
 {
 	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
 	unsigned int chunks = 1;
+	uint32_t csum_flags, csum_val = 0;
 	mbuf_t packet = NULL;
 	char *header;
 
@@ -542,6 +544,12 @@ net_input(ifnet_t ifp, const uint8_t *frame, size_t length)
 	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
 		mbuf_freem(packet);
 		return false;
+	}
+	if (ifp == net_ifp) {
+		csum_flags = annibale_net_rx_csum_flags(frame, length, hw_csum_ok, &csum_val);
+		if (csum_flags != 0) {
+			mbuf_set_csum_performed(packet, csum_flags, csum_val);
+		}
 	}
 	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
 	header = mbuf_data(packet);
@@ -559,20 +567,26 @@ lx_os_awdl_input(const unsigned char *frame, unsigned long length)
 	if (awdl_ifp && (ifnet_flags(awdl_ifp) & IFF_RUNNING) && length >= ETHER_HDR_LEN &&
 	    frame[12] == 0x86 && frame[13] == 0xdd &&
 	    ((frame[0] & 1) || !memcmp(frame, awdl_address, ETHER_ADDR_LEN))) {
-		net_input(awdl_ifp, frame, length);
+		net_input(awdl_ifp, frame, length, false);
 	}
 }
 
 void
-annibale_net_input(const uint8_t *frame, size_t length)
+annibale_net_input_csum(const uint8_t *frame, size_t length, bool hw_csum_ok)
 {
 	trace_frame("in ", frame, length, length);
-	if (!net_input(net_ifp, frame, length)) {
+	if (!net_input(net_ifp, frame, length, hw_csum_ok)) {
 		net_count.dropped_in++;
 		return;
 	}
 	net_count.received++;
 	net_count.received_bytes += length;
+}
+
+void
+annibale_net_input(const uint8_t *frame, size_t length)
+{
+	annibale_net_input_csum(frame, length, false);
 }
 
 static unsigned net_ioctls_said;

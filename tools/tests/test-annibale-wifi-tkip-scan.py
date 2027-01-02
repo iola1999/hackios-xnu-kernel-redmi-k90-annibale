@@ -278,6 +278,10 @@ static void management_received(struct lx_radio *r, const uint8_t *d, unsigned l
 }
 static void say_heard(struct lx_radio *r) { (void)r; }
 static void lx_country_follow(struct lx_radio *r) { (void)r; }
+static bool lx_rx_amsdu_deliver(struct lx_radio *r, const uint8_t *d, unsigned l, bool g) {
+    (void)r; (void)d; (void)l; (void)g;
+    return false;
+}
 
 static unsigned eth_rx_count;
 static uint8_t eth_rx_buf[256];
