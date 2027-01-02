@@ -132,19 +132,58 @@ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
 static struct vnode_attr adsp_apps_std_va;   /* service thread only, like adsp_apps_std_buf */
 
 /* The data volume holds the tree; the root (system) volume does not. */
+static int adsp_apps_std_vfs_load(const char *local, uint8_t **data_out, uint64_t *size_out);
+static int adsp_apps_std_vfs_write(const char *local, const uint8_t *data, uint64_t len,
+    uint64_t offset, bool append, bool create, bool truncate);
+#include "annibale_adsp_sensors_seed.inc"
+
 static bool
 adsp_apps_std_store_ready(void)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
-	bool ready = false;
+	bool var_mounted = false;
 
-	if (rootvnode == NULLVP || vnode_lookup("/private/var/annibale", 0, &vp, ctx) != 0) {
+	if (rootvnode == NULLVP || vnode_lookup("/private/var", 0, &vp, ctx) != 0) {
 		return false;
 	}
-	ready = vnode_isdir(vp) && vnode_mount(vp) != vnode_mount(rootvnode);
+	var_mounted = vnode_isdir(vp) && vnode_mount(vp) != vnode_mount(rootvnode);
 	vnode_put(vp);
-	return ready;
+	if (!var_mounted) {
+		return false;
+	}
+	if (adsp_apps_std_sensors_present()) {
+		return true;
+	}
+	if (!adsp_apps_std_seed_attempted) {
+		adsp_apps_std_seed_attempted = true;
+		uint8_t *tar_buf = NULL;
+		uint64_t tar_len = 0;
+		int lerr = adsp_apps_std_vfs_load(ADSP_SENSORS_TAR_PATH, &tar_buf, &tar_len);
+		if (lerr == 0 && tar_buf != NULL && tar_len > 0) {
+			static const struct adsp_sensors_seed_ops vfs_ops = {
+				.mkdir_dir   = adsp_sensors_vfs_mkdir_cb,
+				.file_exists = adsp_sensors_vfs_file_exists_cb,
+				.write_file  = adsp_sensors_vfs_write_cb,
+			};
+			uint32_t seeded = 0;
+			int serr = adsp_sensors_tar_extract(tar_buf, (size_t)tar_len, &vfs_ops,
+			    NULL, &seeded);
+			kfree_data(tar_buf, (size_t)tar_len);
+			say("fastrpc: seeded %u sensor files (%llu bytes) into /private/var/annibale (err=%d)\n",
+			    seeded, (unsigned long long)tar_len, serr);
+			if (adsp_apps_std_sensors_present()) {
+				return true;
+			}
+		} else if (tar_buf != NULL) {
+			kfree_data(tar_buf, (size_t)tar_len);
+		}
+	}
+	if (!adsp_apps_std_missing_warned) {
+		adsp_apps_std_missing_warned = true;
+		say("fastrpc: /private/var/annibale/vendor/etc/sensors missing; build boot-ios.img with assemble.py --sensors\n");
+	}
+	return adsp_sensors_vfs_exists("/private/var/annibale", true);
 }
 
 static int

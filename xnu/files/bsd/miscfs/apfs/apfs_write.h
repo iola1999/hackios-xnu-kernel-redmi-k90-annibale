@@ -144,6 +144,9 @@ int apfs_w_clone(struct apfs_wtx *w, uint64_t src, uint64_t dir, const char *nam
 /* The object's document id, assigned from the volume's counter the first time. */
 int apfs_w_docid(struct apfs_wtx *w, uint64_t id, uint32_t *docid);
 
+/* Move src_id's document id and UF_TRACKED flag onto dst_id in one transaction. */
+int apfs_w_transfer_docid(struct apfs_wtx *w, uint64_t src_id, uint64_t dst_id);
+
 #ifndef KERNEL
 /*
  * A volume built over data already on the disk (apfs_wadopt.inc; apfs-tool annfs).  Object

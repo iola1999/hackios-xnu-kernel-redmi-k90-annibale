@@ -46,6 +46,8 @@ HARNESS = r'''
 #define RING_MASK (RING_FRAMES-1u)
 #define NSEC_PER_MSEC 1000000
 #define ANNIBALE_GUARD_SILENT 999
+#define ANNIBALE_AUDIO_ROUTE_SPEAKER 0u
+#define ANNIBALE_AUDIO_ROUTE_RECEIVER 1u
 #define THREAD_UNINT 0
 #define THREAD_AWAKENED 0
 #define THREAD_CONTINUE_NULL 0
@@ -65,8 +67,8 @@ static bool reach_write_failed, reach_stream_active, locked;
 static volatile bool reach_init_pending = true;
 static volatile uint32_t reach_vol_wake_gen;
 static unsigned reports, iterations, feeds, amp_on, amp_off, wakeups, vol_applied;
-static uint32_t mock_vol_below, mock_vol_gen, last_guard_atten, last_amp_below;
-static bool mock_vol_muted, last_amp_muted, mute_wakeup_mode;
+static uint32_t mock_vol_below, mock_vol_gen, mock_amp_route, last_guard_atten, last_amp_below;
+static bool mock_vol_muted, last_amp_muted, mute_wakeup_mode, receiver_atten_mode;
 static bool loud, fail, second, late;
 static bool fail_start, fail_stop, fail_submission, graphs=true, refuse;
 static unsigned graph_starts, graph_stops, refusals, sleeps;
@@ -102,6 +104,7 @@ static void thread_terminate(void *p) {
 static bool annibale_audio_volume(uint32_t *a,bool *b,uint32_t *c) {
     *a=mock_vol_below;*b=mock_vol_muted;*c=mock_vol_gen;return mock_vol_gen!=0;
 }
+uint32_t annibale_audio_amp_route(void) { return mock_amp_route; }
 static void annibale_guard_attenuation(uint32_t a) { last_guard_atten=a; }
 static void annibale_audio_amp_set_volume(uint32_t a,bool b) { vol_applied++;last_amp_below=a;last_amp_muted=b; }
 static bool annibale_audio_amp_power(bool on) {
@@ -138,6 +141,26 @@ static void thread_block(int mode) {
         if(vol_applied>=1 && mock_vol_gen==1) longjmp(finished,1);
         return;
     }
+    if(receiver_atten_mode) {
+        if(!graphs && mock_vol_gen==0) {
+            /* Minimum non-zero iOS step (-45 dB = 360 eighths): speaker gets 360 + 24 = 384 (-48 dB). */
+            mock_vol_below=360;mock_vol_muted=false;mock_vol_gen=1;mock_amp_route=ANNIBALE_AUDIO_ROUTE_SPEAKER;
+            annibale_audio_reach_wake();
+            return;
+        }
+        if(mock_vol_gen==1 && mock_amp_route==ANNIBALE_AUDIO_ROUTE_SPEAKER) {
+            assert(vol_applied==1u && last_guard_atten==360u + 3u * 8u);
+            /* Switch route to RECEIVER without changing volume generation: wakes feeder and adds 12 dB trim (360 + 120 = 480). */
+            mock_amp_route=ANNIBALE_AUDIO_ROUTE_RECEIVER;
+            annibale_audio_reach_wake();
+            return;
+        }
+        if(mock_amp_route==ANNIBALE_AUDIO_ROUTE_RECEIVER && last_guard_atten==360u + 15u * 8u) {
+            assert(vol_applied==1u);
+            longjmp(finished,1);
+        }
+        return;
+    }
     /* New PCM arrives while the graphs run, or only once they were stopped. */
     if(reports==1 && !second && (!late || !graphs)) {ring_head+=960;second=true;}
     if(fail_start && iterations >= 10) longjmp(finished, 1);
@@ -150,6 +173,7 @@ int main(int argc,char **argv) {
     fail_start=!strcmp(argv[1],"startup-failure");fail_stop=!strcmp(argv[1],"shutdown-failure");
     fail_submission=!strcmp(argv[1],"submission-failure");
     mute_wakeup_mode=!strcmp(argv[1],"mute-wakeup");
+    receiver_atten_mode=!strcmp(argv[1],"receiver-attenuation");
     loud=!strcmp(argv[1],"loud") || fail_start || fail_stop;
     refuse=!strcmp(argv[1],"graph-refused");late=!strcmp(argv[1],"late") || refuse;
     if(!setjmp(finished)) reach_feeder_thread(NULL,0);
@@ -159,6 +183,12 @@ int main(int argc,char **argv) {
         assert(vol_applied==1u && last_guard_atten==ANNIBALE_GUARD_SILENT);
         assert(last_amp_below==384u && last_amp_muted);
         puts("PASS: mute wakeup applied immediately while parked");
+        return 0;
+    }
+    if(receiver_atten_mode) {
+        assert(reports==1u && !graphs && sleeps>=1 && wakeups>=2);
+        assert(vol_applied==1u && last_guard_atten==360u + 15u * 8u);
+        puts("PASS: receiver route adds 12 dB extra attenuation on wake");
         return 0;
     }
     bool failed=fail || fail_submission;
@@ -189,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix='audio-drain-') as temp:
     subprocess.run(['clang', '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     str(src), '-o', str(binary)], check=True)
-    for case in ['async', 'sync', 'loud', 'error', 'submission-failure', 'startup-failure', 'shutdown-failure', 'late', 'graph-refused', 'mute-wakeup']:
+    for case in ['async', 'sync', 'loud', 'error', 'submission-failure', 'startup-failure', 'shutdown-failure', 'late', 'graph-refused', 'mute-wakeup', 'receiver-attenuation']:
         result = subprocess.run([binary, case], capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, (case, result.stdout, result.stderr)
         print(f'PASS {case}: {result.stdout.strip()}')

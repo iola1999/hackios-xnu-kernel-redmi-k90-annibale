@@ -66,6 +66,7 @@ enum {
 	kAKSGeneration          = 0x28,
 	kAKSVerifyPasswordOpts  = 0x2a,         /* in: handle, isMemento, packedPtr, packedLen, isACM */
 	kAKSRefKey              = 0x2b,
+	kAKSRemotePeerGetState  = 0x39,         /* selector 57: _aks_remote_peer_get_state */
 	kAKSAssertPromote       = 0x64,
 	kAKSAssertConsume       = 0x65,
 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
@@ -1002,6 +1003,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		IOLockUnlock(gAKSLock);
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
+
+	case kAKSRemotePeerGetState:
+		args->scalarOutputCount = 0;
+		args->structureOutputSize = 0;
+		return kIOReturnNotReady;
 
 	default:
 		break;

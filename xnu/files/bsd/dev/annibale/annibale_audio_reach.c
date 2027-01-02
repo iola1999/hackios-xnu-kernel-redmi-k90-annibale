@@ -759,11 +759,11 @@ queue_audio_period_async(uint32_t slot)
 	return true;
 }
 
-/* Consume audio from ring buffer, run speaker guard, and fill DMA slot */
+/* Consume audio from ring buffer, run speaker guard, and fill DMA slot (sole caller: reach_feeder_thread) */
 static bool
 fill_period_slot(uint32_t slot, bool muted)
 {
-	int16_t local[PERIOD_FRAMES * CHANNELS];
+	static int16_t local[PERIOD_FRAMES * CHANNELS];
 	volatile int16_t *out = (volatile int16_t *)(volatile void *)(reach_buffer + slot * PERIOD_BYTES);
 	bool has_audio = false;
 
@@ -822,6 +822,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool amp_powered = false;
 	uint32_t amp_retry_cooldown = 0;
 	uint32_t last_vol_gen = 0;
+	uint32_t last_route = UINT32_MAX;
 	uint32_t vol_below = 18 * 8;
 	bool vol_muted = false;
 	bool graphs_built_on_hw = false;
@@ -854,15 +855,24 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 		uint32_t cur_wake = __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE);
 		uint32_t cur_below = 0, cur_gen = 0;
+		uint32_t cur_route = annibale_audio_amp_route();
 		bool cur_muted = false;
-		if (annibale_audio_volume(&cur_below, &cur_muted, &cur_gen) && cur_gen != last_vol_gen) {
+		if (annibale_audio_volume(&cur_below, &cur_muted, &cur_gen) &&
+		    (cur_gen != last_vol_gen || cur_route != last_route)) {
+			bool vol_changed = cur_gen != last_vol_gen;
 			last_vol_gen = cur_gen;
+			last_route = cur_route;
 			vol_below = cur_below;
 			vol_muted = cur_muted;
-			/* 3 dB under what iOS sets: on 12-08, after the boost was gone, iOS's 50% (23 dB down)
-			 * was still heard as a little loud */
-			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + 3 * 8);
-			annibale_audio_amp_set_volume(vol_below, vol_muted);
+			/*
+			 * 3 dB under what iOS sets on the loudspeaker, plus an extra 12 dB (15 dB total) on
+			 * the receiver route where the top TFA986x drives the ear-canal transducer directly.
+			 */
+			uint32_t route_trim = cur_route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? 15 * 8 : 3 * 8;
+			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + route_trim);
+			if (vol_changed) {
+				annibale_audio_amp_set_volume(vol_below, vol_muted);
+			}
 		}
 
 		uint32_t backlog = 0, inflight = 0, sent = 0, done = 0;

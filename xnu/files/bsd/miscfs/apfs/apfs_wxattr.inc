@@ -226,3 +226,83 @@ apfs_w_docid(struct apfs_wtx *w, uint64_t id, uint32_t *docid)
 	}
 	return error;
 }
+
+static bool
+wi_trackable(const struct winode *i)
+{
+	uint16_t ft = wi_mode(i) & APFS_S_IFMT;
+
+	if (ft != APFS_S_IFREG && ft != APFS_S_IFDIR && ft != APFS_S_IFLNK) {
+		return false;
+	}
+	return ft == APFS_S_IFDIR || wi_nlink(i) > 0;
+}
+
+int
+apfs_w_transfer_docid(struct apfs_wtx *w, uint64_t src_id, uint64_t dst_id)
+{
+	struct winode *si = NULL, *di = NULL;
+	struct wxf *sx;
+	uint32_t sflags = 0, dflags = 0, docid = 0;
+	uint8_t d[4];
+	int error = 0;
+
+	if (src_id == dst_id || src_id < APFS_ROOT_DIR_INO_NUM || dst_id < APFS_ROOT_DIR_INO_NUM ||
+	    src_id == APFS_PRIV_DIR_INO_NUM || dst_id == APFS_PRIV_DIR_INO_NUM) {
+		return EINVAL;
+	}
+	si = apfs_alloc(sizeof(*si));
+	di = apfs_alloc(sizeof(*di));
+	if (si == NULL || di == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	error = wi_load(w, src_id, si);
+	if (error == 0) {
+		error = wi_load(w, dst_id, di);
+	}
+	if (error != 0) {
+		goto out;
+	}
+	sflags = w_le32(si->f + WINO_BSDFLAGS);
+	dflags = w_le32(di->f + WINO_BSDFLAGS);
+	sx = wi_xf(si, APFS_INO_EXT_TYPE_DOCUMENT_ID);
+	if (!wi_trackable(si) || !wi_trackable(di) || !(sflags & APFS_BSD_TRACKED) ||
+	    sx == NULL || sx->len != 4 || (docid = w_le32(sx->data)) == 0) {
+		error = EINVAL;
+		goto out;
+	}
+	if ((dflags & APFS_BSD_TRACKED) != 0 || wi_xf(di, APFS_INO_EXT_TYPE_DOCUMENT_ID) != NULL) {
+		error = EEXIST;
+		goto out;
+	}
+	w_put_le32(d, docid);
+	error = wi_xf_set(di, APFS_INO_EXT_TYPE_DOCUMENT_ID, 0, d, 4);
+	if (error != 0) {
+		goto out;
+	}
+	error = wop_begin(w, 0);
+	if (error != 0) {
+		goto out;
+	}
+	wi_xf_del(si, APFS_INO_EXT_TYPE_DOCUMENT_ID);
+	w_put_le32(si->f + WINO_BSDFLAGS, sflags & ~APFS_BSD_TRACKED);
+	wi_touch(si, false);
+	wi_bump_wgen(si);
+	w_put_le32(di->f + WINO_BSDFLAGS, dflags | APFS_BSD_TRACKED);
+	wi_touch(di, false);
+	wi_bump_wgen(di);
+	error = wi_store(w, si);
+	if (error == 0) {
+		error = wi_store(w, di);
+	}
+	error = wop_end(w, error);
+out:
+	if (si != NULL) {
+		apfs_free(si, sizeof(*si));
+	}
+	if (di != NULL) {
+		apfs_free(di, sizeof(*di));
+	}
+	return error;
+}

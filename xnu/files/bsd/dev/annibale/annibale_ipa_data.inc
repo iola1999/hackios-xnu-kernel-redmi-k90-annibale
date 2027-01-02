@@ -846,9 +846,6 @@ annibale_ipa_modem_stop_locked(bool q6)
 {
 	int rc = q6 && __atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) ? -ENODEV : 0;
 	__atomic_store_n(&ipa_data_is_ready, false, __ATOMIC_RELEASE);
-	if (!q6) {
-		annibale_modem_smp2p_set_ipa_clk(true, false);
-	}
 	if (ipa_diag_port != NULL) {
 		annibale_qrtr.close(ipa_diag_port);
 		ipa_diag_port = NULL;
@@ -859,9 +856,7 @@ annibale_ipa_modem_stop_locked(bool q6)
 	    __atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
 		rc = ipa_data_gsi_teardown(false, q6);
 	}
-	if (q6) {
-		annibale_modem_smp2p_set_ipa_clk(true, false);
-	}
+	annibale_modem_smp2p_set_ipa_clk(true, false);
 	ipa_left_off();
 	if (ipa_bringup_state.stage == IPA_BRINGUP_IDLE) {
 		return rc;

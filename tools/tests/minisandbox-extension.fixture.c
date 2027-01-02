@@ -243,7 +243,9 @@ static void issue_contract(proc_t manager, proc_t app, proc_t other) {
     check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/missing", 0x30000, 0, output) == ENOENT);
     check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0, 0, output) == ENOTSUP);
     check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x10000, 0, output) == ENOTSUP);
-    check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x30000, 1, output) == ENOTSUP);
+    check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x20000, 0, output) == ENOTSUP);
+    check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x30000, 1, output) == EINVAL);
+    check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x30000, 2, output) == ENOTSUP);
     check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x30008, 0, output) == ENOTSUP);
     check(issue_raw(manager, app, "com.apple.app-sandbox.read", "/files/document", 0x30080, 0, output) == ENOTSUP);
     /* Seatbelt's modifiers (CANONICAL, NO_REPORT, NOFOLLOW here) are taken; NOFOLLOW reaches the lookup */
@@ -449,11 +451,13 @@ static void untargeted_contract(proc_t tccd, proc_t app, proc_t child) {
     check(issue_untargeted_raw(tccd, class_name, 3, NULL, 0x10, 0, 0, output) == 0);
     check(issue_untargeted_raw(tccd, class_name, 0, "/files/document", 0x28, 0, 0, output) == ENOTSUP);
     check(issue_untargeted_raw(tccd, class_name, 0, "/files/document", 0x20, app->pid, 0, output) == ENOTSUP);
-    check(issue_untargeted_raw(tccd, class_name, 0, "/files/document", 0x10020, 0, 0, output) == ENOTSUP);
+    check(issue_untargeted_raw(tccd, class_name, 0, "/files/document", 0x10020, 0, 0, output) == ESRCH);
     check(issue_untargeted_raw(tccd, class_name, 0, "/missing", 0, 0, 0, output) == ENOENT);
     check(issue_untargeted_raw(tccd, class_name, 0, "relative", 0, 0, 0, output) == EINVAL);
     check(issue_untargeted_raw(tccd, class_name, 0, NULL, 0, 0, 0, output) == ENOTSUP);
-    check(issue_untargeted_raw(tccd, class_name, 1, "/files/document", 0, 0, 0, output) == ENOTSUP);
+    check(issue_untargeted_raw(tccd, class_name, 1, "/files/document", 0, 0, 0, output) == EINVAL);
+    check(issue_untargeted_raw(tccd, class_name, 1, NULL, 0, 0, 0, output) == ENOTSUP);
+    check(issue_untargeted_raw(tccd, class_name, 2, "IOUserClient", 0, 0, 0, output) == ENOTSUP);
     check(issue_untargeted_raw(tccd, class_name, 3, "/files/document", 0, 0, 0, output) == ENOTSUP);
     unsigned allowed = tccd->allowed; tccd->allowed = 0;
     check(issue_untargeted_raw(tccd, class_name, 0, "/files/document", 0, 0, 0, output) == EACCES);
@@ -462,7 +466,7 @@ static void untargeted_contract(proc_t tccd, proc_t app, proc_t child) {
     context_fail = 0;
     check(!file.iocount && !directory.iocount);
 
-    check(issue_untargeted_raw(tccd, class_name, 3, NULL, 0x30000, 0, 0, output) == ENOTSUP);
+    check(issue_untargeted_raw(tccd, class_name, 3, NULL, 0x30000, 0, 0, output) == ESRCH);
     check(issue_untargeted_raw(tccd, class_name, 3, NULL, 0, app->pid, (uint32_t)app->version, output) == ENOTSUP);
     check(issue_untargeted_raw(tccd, "a;b", 3, NULL, 0, 0, 0, output) == EINVAL);
     check(issue_untargeted_raw(tccd, "", 3, NULL, 0, 0, 0, output) == EINVAL);
@@ -472,6 +476,59 @@ static void untargeted_contract(proc_t tccd, proc_t app, proc_t child) {
     check(issue_untargeted_raw(tccd, class_name, 3, NULL, 0, 0, 0, output) == 0);
     allocation_fail = 1; check(consume_native(app, output, ENOMEM) == -1); allocation_fail = 0;
     a = consume_native(app, output, 0); check(a > 0);
+    clean();
+}
+
+/* ExtensionFoundation's _EXSandboxExtension Mach service tokens (type 1) and PID-targeted requests (0x10000). */
+static void mach_and_pid_contract(proc_t ext, proc_t host, proc_t other) {
+    const char *cls = "com.apple.pluginkit.plugin-service";
+    const char *svc = "com.apple.InCallService.InCallActivities";
+    char output[0x3ff0], untargeted[0x3ff0], changed[0x3ff0];
+    memset(output, 0xa5, sizeof(output)); memset(untargeted, 0xa5, sizeof(untargeted));
+
+    /* 1. Targeted Mach extension by audit token (chronod / PosterBoard ExtensionKit path). */
+    check(issue_raw(ext, host, cls, svc, 0x30000, 1, output) == 0);
+    check(strlen(output) == 48 && !directory.usecount && !file.usecount);
+    check(consume_native(other, output, EPERM) == -1);
+    int64_t h = consume_native(host, output, 0);
+    check(h > 0 && release_raw(host, h, 0, NULL) == 0);
+    host->version++;
+    check(consume_native(host, output, ESRCH) == -1);
+    host->version--;
+    clean();
+
+    /* 2. Targeted Mach, file, and generic extensions by PID (flags 0x10000, pidversion 0). */
+    check(issue_untargeted_raw(ext, cls, 1, svc, 0x10000, host->pid, 0, output) == 0);
+    h = consume_native(host, output, 0);
+    check(h > 0 && release_raw(host, h, 0, NULL) == 0);
+    version_change = 1;
+    check(issue_untargeted_raw(ext, cls, 1, svc, 0x10000, host->pid, 0, output) == ESRCH);
+    check(issue_untargeted_raw(ext, "com.apple.app-sandbox.read", 0, "/files/document", 0x10000, host->pid, 0, output) == 0);
+    check(file.usecount == 1);
+    h = consume_native(host, output, 0);
+    check(h > 0 && release_raw(host, h, 0, NULL) == 0);
+    check(issue_untargeted_raw(ext, "com.apple.tcc.kTCCServiceMicrophone", 3, NULL, 0x30000, host->pid, (uint32_t)host->version, output) == 0);
+    h = consume_native(host, output, 0);
+    check(h > 0 && release_raw(host, h, 0, NULL) == 0);
+    clean();
+
+    /* 3. Invalid Mach service names and malformed classes are rejected cleanly. */
+    check(issue_raw(ext, host, cls, "", 0x30000, 1, output) == EINVAL);
+    check(issue_raw(ext, host, cls, "/not/a/mach/service", 0x30000, 1, output) == EINVAL);
+    check(issue_raw(ext, host, cls, "bad;service", 0x30000, 1, output) == EINVAL);
+    check(issue_raw(ext, host, "bad;class", svc, 0x30000, 1, output) == EINVAL);
+    check(issue_raw(ext, host, "", svc, 0x30000, 1, output) == EINVAL);
+    check(issue_raw(ext, host, cls, NULL, 0x30000, 1, output) == EFAULT);
+
+    /* 4. Untargeted Mach extension and HMAC separation from file/generic tokens. */
+    check(issue_untargeted_raw(ext, cls, 1, svc, 0, 0, 0, untargeted) == 0);
+    check(!minisandbox_extensions && !allocations);
+    h = consume_native(host, untargeted, 0);
+    check(h > 0 && release_raw(host, h, 0, NULL) == 0 && !allocations);
+    strcpy(changed, untargeted); changed[strlen(changed) - 1] = 'Z';
+    check(consume_native(host, changed, EINVAL) == -1);
+    strcpy(changed, untargeted); strcat(changed, ";extra");
+    check(consume_native(host, changed, EINVAL) == -1);
     clean();
 }
 
@@ -486,6 +543,7 @@ int main(void) {
     lifecycle_contract(&processes[0], &processes[1], &processes[3]);
     identifier_contract(&processes[0], &processes[1]);
     untargeted_contract(&processes[4], &processes[1], &processes[3]);
+    mach_and_pid_contract(&processes[4], &processes[1], &processes[2]);
     check(minisandbox_policy_syscall(&processes[0], 66, 123) == EPERM && set_calls == 1);
     check(minisandbox_policy_syscall(&processes[1], 4, 456) == EFAULT && get_calls == 1);
     int other_calls[] = {-1, 0, 1, 2, 3, 8, 9, 17, 63, 64};

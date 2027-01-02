@@ -352,6 +352,7 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	case DKIOCGETCOMMANDPOOLSIZE:
 		*(uint32_t *)data = ufs_native_on && ufs_lun[part] != 0xff ? ufshc_queue_depth() : 1u;
 		return 0;
+	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
 		if (ufs_darwin_var_part < 0 || part != (uint32_t)ufs_darwin_var_part) {
 			return EROFS;

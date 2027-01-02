@@ -106,10 +106,13 @@ static const unsigned ufs_parts = 2, ufs_buffer_size = 4u << 20;
 static uint32_t ufs_bsize[] = {4096, 4096};
 static struct { struct { uint32_t block_size, blocks; } part[2]; } storage = {{{4096, 8192}, {4096, 16384}}}, *ufs_page = &storage;
 static int ufs_darwin_var_part = 1;
-static uint8_t ufs_lun[2];
+static uint8_t ufs_lun[2] = {0, 2};
 static uint64_t ufs_lun_offset[2];
 static uint32_t hc_nslots = 30;
-static int ufshc_sync_cache(uint8_t lun) { (void)lun; return 0; }
+static unsigned sync_calls;
+static uint8_t last_sync_lun = 0xff;
+static int sync_rc;
+static int ufshc_sync_cache(uint8_t lun) { sync_calls++; last_sync_lun = lun; return sync_rc; }
 static int ufshc_unmap(uint8_t lun, uint64_t lba, uint32_t n) { (void)lun; (void)lba; (void)n; return 0; }
 '''
 
@@ -143,6 +146,20 @@ int main(void) {
         assert(blocks * block == ufs_buffer_size);
         block = 4096;
         assert(!ufs_ioctl(part, DKIOCSETBLOCKSIZE, (char *)&block, 0, NULL));
+        if (part == 0) {
+            assert(ufs_ioctl(part, DKIOCSYNCHRONIZECACHE, NULL, 0, NULL) == EROFS);
+            assert(ufs_ioctl(part, DKIOCSYNCHRONIZE, NULL, 0, NULL) == EROFS);
+            assert(sync_calls == 0);
+        } else {
+            assert(!ufs_ioctl(part, DKIOCSYNCHRONIZECACHE, NULL, 0, NULL));
+            assert(sync_calls == 1 && last_sync_lun == 2);
+            assert(!ufs_ioctl(part, DKIOCSYNCHRONIZE, NULL, 0, NULL));
+            assert(sync_calls == 2 && last_sync_lun == 2);
+            sync_rc = EIO;
+            assert(ufs_ioctl(part, DKIOCSYNCHRONIZE, NULL, 0, NULL) == EIO);
+            assert(sync_calls == 3);
+            sync_rc = 0;
+        }
         ufs_lun[part] = 0xff;
         assert(!ufs_ioctl(part, DKIOCGETCOMMANDPOOLSIZE, (char *)&count, 0, NULL) && count == 1);
     }

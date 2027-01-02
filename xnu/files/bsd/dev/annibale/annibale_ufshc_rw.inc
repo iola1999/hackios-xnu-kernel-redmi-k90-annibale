@@ -1083,29 +1083,31 @@ ufshc_sync_cache(uint8_t lun)
 {
 	struct hc_slot *s;
 	struct hc_cmd c;
-	int e;
+	int e = 0;
 
-	if (!hc_usable || !hc_in || hc_dead || hc_closed || !hc_write_enabled) {
+	if (!hc_usable || !hc_in || hc_dead || hc_closed || !hc_write_enabled || (s = hc_take(true)) == NULL) {
 		return ENXIO;
 	}
-	s = hc_take(true);
-	if (s == NULL) {
-		return ENXIO;
-	}
-
 	bzero(&c, sizeof(c));
 	c.upiu[0] = UPIU_COMMAND;
 	c.upiu[2] = lun;
 	c.upiu[3] = (uint8_t)s->number;
 	c.upiu[16] = 0x35; /* SYNCHRONIZE CACHE(10) */
 	c.dw0 = UTRD_CT_UFS | UTRD_DD_NONE | UTRD_INT;
-
-	e = hc_place(s, &c, 0);
-	if (e == 0) {
-		e = hc_ring(s);
-	}
-	if (e == 0) {
-		e = hc_complete(s, "SYNCHRONIZE CACHE(10)", false);
+	for (int attempt = 0; attempt < 2; attempt++) {
+		volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+		e = hc_place(s, &c, 0);
+		if (e == 0) {
+			e = hc_ring(s);
+		}
+		if (e == 0) {
+			e = hc_complete(s, "SYNCHRONIZE CACHE(10)", false);
+		}
+		/* Retry once on SCSI CHECK CONDITION (0x02) + UNIT ATTENTION (sense key 0x06). */
+		if (e != EIO || (s->utrd[2] & 0xff) != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE ||
+		    r[3] != s->number || r[6] != 0 || r[7] != 0x02 || (r[34 + 2] & 0x0f) != 0x06) {
+			break;
+		}
 	}
 	if (e != ETIMEDOUT) {
 		lck_mtx_lock(&hc_lock);

@@ -130,6 +130,7 @@ void annibale_audio_amp_set_volume(uint32_t below_eighths_db, bool muted);
 bool annibale_audio_amp_probe(void);
 bool annibale_audio_amp_power(bool enable);
 bool annibale_audio_amp_set_route(uint32_t route);
+uint32_t annibale_audio_amp_route(void);
 void annibale_audio_amp_status(const char *when);
 
 /* ---- Silicon errata tables from tfa986x_specific & tfa9865_specific -------------------------- */
@@ -1079,7 +1080,7 @@ annibale_audio_amp_set_route(uint32_t route)
 	bool live = (route != amp_route && power_state == AMP_POWER_ON) || amp_route_repower;
 
 	if (route != amp_route) {
-		amp_route = route;
+		__atomic_store_n(&amp_route, route, __ATOMIC_RELEASE);
 		amp_route_repower = false;
 	}
 	if (live) {
@@ -1090,6 +1091,12 @@ annibale_audio_amp_set_route(uint32_t route)
 	}
 	lck_mtx_unlock(amp_state_lock);
 	return ok;
+}
+
+uint32_t
+annibale_audio_amp_route(void)
+{
+	return __atomic_load_n(&amp_route, __ATOMIC_ACQUIRE);
 }
 
 void

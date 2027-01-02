@@ -236,7 +236,15 @@ modem_ssr_handle_crash(void)
 			mmio_wr(tcsr_lock_base, 0u);
 		}
 	}
-	if (released) {
+	/*
+	 * Do not strip VMID_MSS_MSA Stage-2 / XPU ownership from the 96 MB DSM pools while
+	 * IPA 5.5 Q6 EE1 or AP GSI DMA is still active: in-flight IPA accesses into unassigned
+	 * DSM memory raise a Qualcomm NOC/XPU fault (ARM64 SError panic). When IPA remains
+	 * active (!q6_halt && !annibale_ipa_return_safe()), MPSS stays off until SoC reset.
+	 */
+	bool ipa_quiescent = q6_halt ? (q6_rc == 0 && annibale_ipa_ssr_ap_stopped()) :
+	    annibale_ipa_return_safe();
+	if (released && ipa_quiescent) {
 		modem_dsm_unassign();
 	}
 	if (claimed) {

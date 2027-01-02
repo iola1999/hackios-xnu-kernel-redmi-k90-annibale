@@ -1025,6 +1025,19 @@ int main(void) {{
     assert(find_ev("unassign dsm1") > find_ev("PAS_SHUTDOWN 38") && find_ev("unassign dsm1") < find_ev("bringup"));
     assert(find_ev("unassign dsm2") > find_ev("unassign dsm1") && find_ev("unassign dsm2") < find_ev("bringup"));
 
+    /* Unforced MPSS crash while IPA 5.5 DMA remains active (!q6_halt && !ipa_return_safe)
+     * must retain DSM1/DSM2 assigned until SoC reset instead of triggering XPU/Stage-2 SError. */
+    running_state();
+    mpss_dsm_assigned = 3u;
+    ipa_q6_halt_on = false;
+    ipa_return_safe = false;
+    mpss_crashed = true;
+    modem_ssr_tick(&sv);
+    assert(mpss_offline && mpss_dsm_assigned == 3u);
+    assert(find_ev("unassign dsm1") < 0 && find_ev("unassign dsm2") < 0 && find_ev("bringup") < 0);
+    assert(strstr(last_log, "left off: IPA active") != NULL);
+    ipa_return_safe = true;
+
     /* Failed PAS_SHUTDOWN must NOT unassign DSM1/DSM2 while MPSS remains authenticated. */
     running_state();
     mpss_dsm_assigned = 3u;

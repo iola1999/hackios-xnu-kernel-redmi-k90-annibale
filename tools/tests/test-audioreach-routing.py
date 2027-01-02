@@ -275,6 +275,8 @@ FEEDER_HARNESS = r'''
 #define RING_MASK (RING_FRAMES-1u)
 #define NSEC_PER_MSEC 1000000
 #define ANNIBALE_GUARD_SILENT 999
+#define ANNIBALE_AUDIO_ROUTE_SPEAKER 0u
+#define ANNIBALE_AUDIO_ROUTE_RECEIVER 1u
 #define THREAD_UNINT 0
 #define THREAD_AWAKENED 0
 #define THREAD_CONTINUE_NULL 0
@@ -328,6 +330,7 @@ static void thread_terminate(void *p) {
 }
 
 static bool annibale_audio_volume(uint32_t *a, bool *b, uint32_t *c) { (void)a; (void)b; (void)c; return false; }
+static uint32_t annibale_audio_amp_route(void) { return ANNIBALE_AUDIO_ROUTE_SPEAKER; }
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
 static void annibale_audio_amp_set_volume(uint32_t a, bool b) { (void)a; (void)b; }
 

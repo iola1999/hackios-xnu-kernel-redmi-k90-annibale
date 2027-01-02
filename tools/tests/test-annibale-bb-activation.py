@@ -53,6 +53,23 @@ int main(void) {
     const uint8_t iccid2[10] = { 0x89, 0x86, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x3f };
     assert(bba_iccid_from_ef(ef_iccid, 10, out) && memcmp(out, iccid, 10) == 0);
     assert(!bba_iccid_from_ef(ef_iccid, 9, out));
+    /* China Mobile hexadecimal ICCID 898600e01726fa030516 passes; blank/non-89/non-BCD prefix rejected */
+    const uint8_t ef_cmcc_hex[10] = { 0x98, 0x68, 0x00, 0x0e, 0x71, 0x62, 0xaf, 0x30, 0x50, 0x61 };
+    const uint8_t cmcc_hex[10] = { 0x89, 0x86, 0x00, 0xe0, 0x17, 0x26, 0xfa, 0x03, 0x05, 0x16 };
+    assert(bba_iccid_from_ef(ef_cmcc_hex, 10, out) && memcmp(out, cmcc_hex, 10) == 0);
+    const uint8_t ef_all_ff[10] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const uint8_t ef_all_00[10] = { 0 };
+    const uint8_t ef_bad_mii[10] = { 0x88, 0x68, 0x00, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0xf3 };
+    const uint8_t ef_bad_cc[10] = { 0x98, 0xa8, 0x00, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0xf3 };
+    const uint8_t ef_blank_tail_ff[10] = { 0x98, 0x68, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const uint8_t ef_blank_tail_00[10] = { 0x98, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    memcpy(out, cmcc_hex, 10);
+    assert(!bba_iccid_from_ef(ef_all_ff, 10, out) && memcmp(out, cmcc_hex, 10) == 0);
+    assert(!bba_iccid_from_ef(ef_all_00, 10, out) && memcmp(out, cmcc_hex, 10) == 0);
+    assert(!bba_iccid_from_ef(ef_bad_mii, 10, out));
+    assert(!bba_iccid_from_ef(ef_bad_cc, 10, out));
+    assert(!bba_iccid_from_ef(ef_blank_tail_ff, 10, out));
+    assert(!bba_iccid_from_ef(ef_blank_tail_00, 10, out));
 
     /* EF_IMSI 08 09 10 10 32 54 76 98 is 001012345678 9 (odd parity, digit 1 above it): 0010123456789 */
     const uint8_t ef_imsi[9] = { 0x08, 0x09, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98, 0xff };

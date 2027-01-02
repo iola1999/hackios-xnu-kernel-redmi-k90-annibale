@@ -64,6 +64,7 @@ void annibale_audio_set_sink(const char *name, annibale_audio_sink_t sink);
 bool annibale_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 /* The receiver/loudspeaker route (ANNIBALE_AUDIO_SET_ROUTE), in the smart amplifier driver. */
 bool annibale_audio_amp_set_route(uint32_t route);
+uint32_t annibale_audio_amp_route(void);
 void annibale_audio_init(void);
 void annibale_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void annibale_haptic_init(void);        /* boot-arg hv_haptic=N: annibale's vibration motor, the PMIC's haptics block (bsd/dev/annibale_haptic.c) */

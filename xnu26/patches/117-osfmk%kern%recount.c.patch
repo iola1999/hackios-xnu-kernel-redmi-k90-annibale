@@ -1,0 +1,17 @@
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+index ea2e2c015e3d..331a90de03ee 100644
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -160,7 +160,11 @@ recount_startup(void)
+ 	for (unsigned int i = 0; i < cpu_count; i++) {
+ 		cpu_kind_bits |= 1 << _topo_cpu_kinds[i];
+ 	}
+-	_recount_cpu_kind_count = __builtin_popcount(cpu_kind_bits);
++	/*
++	 * CPU-kind tracks are indexed directly by _topo_cpu_kinds[cpu], not by a
++	 * dense rank. Size the allocation to cover the highest active kind index + 1.
++	 */
++	_recount_cpu_kind_count = cpu_kind_bits ? (32u - (unsigned int)__builtin_clz(cpu_kind_bits)) : 1u;
+ 	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
+ 	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
+ 	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);

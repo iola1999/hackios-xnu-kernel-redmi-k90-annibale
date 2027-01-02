@@ -455,6 +455,16 @@ wi_ensure_docid(struct apfs_wtx *w, struct winode *i, uint32_t *docid)
 	return error;
 }
 
+static int
+wi_sync_docid(struct apfs_wtx *w, struct winode *i, uint32_t bsd_flags)
+{
+	if (bsd_flags & APFS_BSD_TRACKED) {
+		return wi_ensure_docid(w, i, NULL);
+	}
+	wi_xf_del(i, APFS_INO_EXT_TYPE_DOCUMENT_ID);
+	return 0;
+}
+
 static void
 wvsb_add(struct apfs_wtx *w, uint32_t off, int64_t delta)
 {

@@ -894,8 +894,8 @@ apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wattr *a)
 		}
 		if (a->set & APFS_WA_FLAGS) {
 			w_put_le32(i->f + WINO_BSDFLAGS, a->flags);
-			if ((a->flags & APFS_BSD_TRACKED) && !(a->set & APFS_WA_NODOCID)) {
-				error = wi_ensure_docid(w, i, NULL);
+			if (!(a->set & APFS_WA_NODOCID)) {
+				error = wi_sync_docid(w, i, a->flags);
 			}
 		}
 		if (a->set & APFS_WA_PCLASS) {

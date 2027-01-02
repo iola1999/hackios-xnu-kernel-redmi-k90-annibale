@@ -115,3 +115,5 @@
 113-osfmk%arm64%caches_asm.s.patch
 114-osfmk%kern%lock_ticket.c.patch
 115-osfmk%kern%locks.c.patch
+116-osfmk%kern%task.c.patch
+117-osfmk%kern%recount.c.patch

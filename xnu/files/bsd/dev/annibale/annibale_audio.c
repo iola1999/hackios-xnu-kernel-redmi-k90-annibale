@@ -46,7 +46,7 @@
 
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 
-#define CHUNK_FRAMES    1024            /* what one pass of write() moves */
+#define CHUNK_FRAMES    256             /* what one pass of write() moves (1 KiB on kernel stack) */
 #define QUIET_MS        500             /* no write for this long: the writer has stopped */
 #define SILENCE         8               /* samples no larger than this are silence */
 #define REC_MAX_SECONDS 1200            /* 220 MB */
@@ -310,6 +310,7 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 			printf("annibale-audio: the route %u could not be set\n", route->route);
 			return EIO;
 		}
+		annibale_audio_reach_wake();
 		printf("annibale-audio: the route: %s\n", route->route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "receiver" : "speaker");
 		return 0;
 	}

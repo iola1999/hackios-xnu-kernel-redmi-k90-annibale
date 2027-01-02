@@ -1,8 +1,16 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 6f8a417e10ae..9e4b95649696 100644
+index 6f8a417e10ae..2990a8e9a61f 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -1043,7 +1043,7 @@ __options_closed_decl(memorystatus_policy_t, uint8_t, {
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include <kern/sched_prim.h>
++#include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <kern/assert.h>
+ #include <kern/debug.h>
+@@ -1043,7 +1044,7 @@ __options_closed_decl(memorystatus_policy_t, uint8_t, {
  
  static memorystatus_policy_t memstat_policy_config = kPolicyDefault;
  
@@ -11,7 +19,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  
  /*
   * Jetsam Page Shortage Thresholds (PSTs):
-@@ -2054,7 +2054,7 @@ memorystatus_init(void)
+@@ -2054,7 +2055,7 @@ memorystatus_init(void)
  
  	memorystatus_sysproc_aging_aggr_pages = (unsigned int)MEMSTAT_PERCENT_TOTAL_PAGES(MEMORYSTATUS_AGGR_SYSPROC_AGING_PERCENTAGE);
  
@@ -20,7 +28,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  		memorystatus_delta = (unsigned int)MEMSTAT_PERCENT_TOTAL_PAGES(MEMORYSTATUS_DELTA_PERCENTAGE_SMALL);
  	} else {
  		memorystatus_delta = (unsigned int)MEMSTAT_PERCENT_TOTAL_PAGES(MEMORYSTATUS_DELTA_PERCENTAGE_LARGE);
-@@ -2063,7 +2063,7 @@ memorystatus_init(void)
+@@ -2063,7 +2064,7 @@ memorystatus_init(void)
  	if (memorystatus_critical_threshold_mb != 0) {
  		memstat_critical_threshold = atop_32(memorystatus_critical_threshold_mb << 20);
  	} else {
@@ -29,7 +37,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  			memstat_critical_threshold = MEMSTAT_PERCENT_TOTAL_PAGES(MEMORYSTATUS_CRITICAL_PERCENTAGE_SMALL);
  		} else {
  			memstat_critical_threshold = MEMSTAT_PERCENT_TOTAL_PAGES(MEMORYSTATUS_CRITICAL_PERCENTAGE_LARGE);
-@@ -2077,8 +2077,8 @@ memorystatus_init(void)
+@@ -2077,8 +2078,8 @@ memorystatus_init(void)
  		/*
  		 * For historical reasons, devices with "medium"-sized memory configs have a different critical:idle:pressure ratio
  		 */
@@ -40,7 +48,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  			memstat_idle_threshold = (MEMORYSTATUS_IDLE_RATIO_NUM_MEDIUM * memstat_critical_threshold) /
  			    MEMORYSTATUS_IDLE_RATIO_DENOM_MEDIUM;
  		} else {
-@@ -2091,8 +2091,8 @@ memorystatus_init(void)
+@@ -2091,8 +2092,8 @@ memorystatus_init(void)
  	if (memorystatus_pressure_threshold_mb != 0) {
  		memstat_soft_threshold = atop_32(memorystatus_pressure_threshold_mb << 20);
  	} else {
@@ -51,7 +59,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  			memstat_soft_threshold = (MEMORYSTATUS_PRESSURE_RATIO_NUM_MEDIUM * memstat_critical_threshold) /
  			    MEMORYSTATUS_PRESSURE_RATIO_DENOM_MEDIUM;
  		} else {
-@@ -2107,11 +2107,11 @@ memorystatus_init(void)
+@@ -2107,11 +2108,11 @@ memorystatus_init(void)
  	if (memorystatus_reaper_threshold_mb != 0) {
  		memstat_reaper_threshold = atop_32(memorystatus_reaper_threshold_mb << 20);
  	} else {
@@ -66,7 +74,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  			memstat_reaper_threshold = (MEMORYSTATUS_REAPER_RATIO_NUM_LARGE * memstat_critical_threshold) /
  			    MEMORYSTATUS_REAPER_RATIO_DENOM_LARGE;
  		} else {
-@@ -2124,8 +2124,8 @@ memorystatus_init(void)
+@@ -2124,8 +2125,8 @@ memorystatus_init(void)
  	if (memorystatus_reaper_minimum_age_seconds != MEMORYSTATUS_REAPER_SENTINAL_VALUE_MEANING_USE_DEFAULT) {
  		memstat_reaper_min_age_secs = memorystatus_reaper_minimum_age_seconds;
  	} else {
@@ -77,7 +85,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  			memstat_reaper_min_age_secs = MEMORYSTATUS_REAPER_MIN_AGE_SECS_DEFAULT_MEDIUM;
  		} else {
  			memstat_reaper_min_age_secs = MEMORYSTATUS_REAPER_MIN_AGE_SECS_DEFAULT;
-@@ -2135,8 +2135,8 @@ memorystatus_init(void)
+@@ -2135,8 +2136,8 @@ memorystatus_init(void)
  	if (memorystatus_reaper_minimum_age_apps_seconds != MEMORYSTATUS_REAPER_SENTINAL_VALUE_MEANING_USE_DEFAULT) {
  		memstat_reaper_min_age_apps_secs = memorystatus_reaper_minimum_age_apps_seconds;
  	} else {
@@ -88,7 +96,7 @@ index 6f8a417e10ae..9e4b95649696 100644
  			memstat_reaper_min_age_apps_secs = MEMORYSTATUS_REAPER_MIN_AGE_APPS_SECS_DEFAULT_MEDIUM;
  		} else {
  			memstat_reaper_min_age_apps_secs = MEMORYSTATUS_REAPER_MIN_AGE_APPS_SECS_DEFAULT;
-@@ -2207,7 +2207,7 @@ memorystatus_init(void)
+@@ -2207,7 +2208,7 @@ memorystatus_init(void)
  	} else {
  		memorystatus_freeze_threshold = (unsigned int)MEMSTAT_PERCENT_TOTAL_PAGES(MEMORYSTATUS_FREEZE_THRESHOLD_PERCENTAGE);
  	}
@@ -97,3 +105,76 @@ index 6f8a417e10ae..9e4b95649696 100644
  
  	if (memorystatus_swap_all_apps) {
  		/*
+@@ -4814,6 +4815,26 @@ memstat_do_priority_kill(jetsam_state_t state,
+ 			state->bg_approached = true;
+ 			memorystatus_broadcast_jetsam_pressure(kVMPressureBackgroundJetsam);
+ 		}
++		if (priority >= JETSAM_PRIORITY_FOREGROUND && priority < JETSAM_PRIORITY_DRIVER_APPLE) {
++			/*
++			 * Give an asynchronously exiting foreground/audio victim up to 750 ms
++			 * (in 25 ms steps, exiting immediately once healthy) to tear down its
++			 * vm_map and IOKit graphics allocations before escalating into desktop
++			 * bands (SpringBoard / backboardd).
++			 */
++			struct memorystatus_system_health_s health_status;
++			bool healthy = false;
++			for (unsigned int step = 0; step < 30; step++) {
++				if (memstat_check_system_health(&health_status)) {
++					healthy = true;
++					break;
++				}
++				delay_for_interval(25, NSEC_PER_MSEC);
++			}
++			if (!healthy && !memstat_check_system_health(&health_status)) {
++				memstat_purge_caches(state);
++			}
++		}
+ 	}
+ 	os_reason_free(jetsam_reason);
+ 
+@@ -5154,7 +5175,8 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
+ 		jetsam_reason = os_reason_create(OS_REASON_JETSAM, JETSAM_REASON_MEMORY_PERPROCESSLIMIT);
+ 		if (jetsam_reason == NULL) {
+ 			memorystatus_log_error("task_exceeded footprint: failed to allocate jetsam reason\n");
+-		} else if (corpse_for_fatal_memkill && proc_send_synchronous_EXC_RESOURCE(p) == FALSE) {
++		} else if (corpse_for_fatal_memkill && proc_send_synchronous_EXC_RESOURCE(p) == FALSE &&
++		    get_task_phys_footprint(proc_task(p)) < (1024ULL << 20)) {
+ 			/* Set OS_REASON_FLAG_GENERATE_CRASH_REPORT to generate corpse */
+ 			jetsam_reason->osr_flags |= OS_REASON_FLAG_GENERATE_CRASH_REPORT;
+ 		}
+@@ -5229,7 +5251,8 @@ memorystatus_on_conclave_limit_exceeded(const int max_footprint_mb)
+ 	jetsam_reason = os_reason_create(OS_REASON_JETSAM, JETSAM_REASON_MEMORY_CONCLAVELIMIT);
+ 	if (jetsam_reason == NULL) {
+ 		memorystatus_log_error("task_exceeded_conclave: failed to allocate jetsam reason\n");
+-	} else if (corpse_for_fatal_memkill && proc_send_synchronous_EXC_RESOURCE(p) == FALSE) {
++	} else if (corpse_for_fatal_memkill && proc_send_synchronous_EXC_RESOURCE(p) == FALSE &&
++	    get_task_phys_footprint(proc_task(p)) < (1024ULL << 20)) {
+ 		/* Set OS_REASON_FLAG_GENERATE_CRASH_REPORT to generate corpse */
+ 		jetsam_reason->osr_flags |= OS_REASON_FLAG_GENERATE_CRASH_REPORT;
+ 	}
+@@ -5448,22 +5471,12 @@ memorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t
+ void
+ proc_memstat_skip(proc_t p, boolean_t set)
+ {
+-#if DEVELOPMENT || DEBUG
+-	if (p) {
+-		proc_list_lock();
+-		if (set == TRUE) {
+-			p->p_memstat_state |= P_MEMSTAT_SKIP;
+-		} else {
+-			p->p_memstat_state &= ~P_MEMSTAT_SKIP;
+-		}
+-		proc_list_unlock();
+-	}
+-#else
+ #pragma unused(p, set)
+ 	/*
+-	 * do nothing
++	 * Match RELEASE kernel no-op semantics even in DEVELOPMENT builds so a
++	 * runaway foreground process triggering EXC_RESOURCE is never marked
++	 * P_MEMSTAT_SKIP and exempted from jetsam ahead of SpringBoard/backboardd.
+ 	 */
+-#endif /* DEVELOPMENT || DEBUG */
+ 	return;
+ }
+ 

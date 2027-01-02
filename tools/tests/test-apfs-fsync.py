@@ -146,17 +146,18 @@ int main(void) {
 def main():
     source = SOURCE.read_text()
     directory_ops = SOURCE.with_name("apfs_vnops_dir.inc").read_text()
+    ioctl_ops = SOURCE.with_name("apfs_vnops_ioctl.inc").read_text()
     start = directory_ops.index("static void\napfs_wgone(")
     gone = directory_ops[start:directory_ops.index("\n}", start) + 2]
     start = source.index("static int\napfs_sync_pages(")
     end = source.index("\n}", source.index("int\napfs_vnop_fsync(")) + 2
     fsync = source[start:end]
-    start = source.index("\tcase F_FULLFSYNC:", source.index("apfs_vnop_ioctl("))
-    end = source.index("\tcase FSIOC_CAS_BSDFLAGS:", start)
+    start = ioctl_ops.index("\tcase F_FULLFSYNC:", ioctl_ops.index("apfs_vnop_ioctl("))
+    end = ioctl_ops.index("\tcase FSIOC_CAS_BSDFLAGS:", start)
     ioctl = """static int ioctl_sync(int op, vnode_t vp) {
         struct apfs_mount *am = vp->node.an_mount;
         void *w = apfs_wtx_of(am);
-        switch (op) {\n""" + source[start:end] + "default: return EINVAL; } }\n"
+        switch (op) {\n""" + ioctl_ops[start:end] + "default: return EINVAL; } }\n"
     with tempfile.TemporaryDirectory() as directory:
         c_file = Path(directory) / "sync.c"
         binary = c_file.with_suffix("")

@@ -1,0 +1,33 @@
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index bac41b9376b7..3cd2306b872f 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7364,11 +7364,15 @@ PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND(int max_footprint_mb,
+ 	}
+ 
+ 	/*
+-	 * Do not generate a corpse fork if the violation is a fatal one
+-	 * or the process wants synchronous EXC_RESOURCE exceptions.
++	 * Do not generate a corpse fork if the violation is a fatal one,
++	 * the process wants synchronous EXC_RESOURCE exceptions, or the task
++	 * already consumes >= 1024 MiB (cloning a multi-GiB VM map under
++	 * memory pressure exhausts free pages and cascades jetsam into UI bands).
+ 	 */
++	const bool suppress_large_corpse = (max_footprint_mb >= 1024) ||
++	    (get_task_phys_footprint(task) >= (1024ULL << 20));
+ 	if ((exception_options & EXC_RESOURCE_FATAL) || send_sync_exc_resource || !exc_via_corpse_forking) {
+-		if (exception_options & EXC_RESOURCE_FATAL) {
++		if ((exception_options & EXC_RESOURCE_FATAL) && !suppress_large_corpse) {
+ 			vm_map_set_corpse_source(task->map);
+ 		}
+ 
+@@ -7386,6 +7390,9 @@ PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND(int max_footprint_mb,
+ 		if (disable_exc_resource_during_audio && audio_active && task->task_jetsam_realtime_audio) {
+ 			printf("process %s[%d] crossed memory high watermark (%d MB); EXC_RESOURCE "
+ 			    "suppressed due to audio playback.\n", procname, pid, max_footprint_mb);
++		} else if (suppress_large_corpse) {
++			printf("process %s[%d] crossed memory high watermark (%d MB); EXC_RESOURCE "
++			    "corpse suppressed (>= 1024 MB).\n", procname, pid, max_footprint_mb);
+ 		} else {
+ 			task_enqueue_exception_with_corpse(task, EXC_RESOURCE,
+ 			    code, EXCEPTION_CODE_MAX, NULL, FALSE);
