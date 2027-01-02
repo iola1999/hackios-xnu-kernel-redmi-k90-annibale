@@ -32,6 +32,7 @@ void mhi_pcie_wake(void);
 /* the card's sleep (mhi_pcie_sleep.inc): its registers past 0xfe0 are reached between mhi_pcie_awake() and _rest() */
 bool mhi_pcie_awake(void);
 bool mhi_pcie_link_active(void);
+void mhi_pcie_link_suspect(bool suspect);
 bool mhi_pcie_endpoint_ready(void);
 void mhi_pcie_stop_dma(void);
 void mhi_pcie_assert_perst(vm_offset_t base);
