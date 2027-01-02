@@ -519,6 +519,7 @@ static void rw_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)))
 static void ensure_function_encoder(void);
 static void ensure_function_reflection(void);
 
+#include <pthread.h>
 #include "annibalemetal_console.inc"
 
 /* Buffer teardown instrumentation, gated on ANNIBALE_METAL_LOG_VERBOSE=1. When enabled, records
@@ -541,12 +542,11 @@ static void
 rw_print(const char *fmt, ...)
 {
 	static char who[96];
+	static dispatch_once_t who_once;
 	FILE *out = rw_console != NULL ? rw_console : stdout;
 	va_list ap;
 
-	if (who[0] == '\0') {
-		snprintf(who, sizeof(who), "annibalemetal[%s %d]", getprogname(), getpid());
-	}
+	dispatch_once(&who_once, ^{ snprintf(who, sizeof(who), "annibalemetal[%s %d]", getprogname(), getpid()); });
 	flockfile(out);
 	fprintf(out, "%s: ", who);
 	va_start(ap, fmt);
@@ -655,34 +655,15 @@ rw_pipeline_dump(void)
 #include "annibalemetal_mesa.inc"
 
 /*
- * Say a thing once, per place that says it.
- *
- * Every method of this driver that declines to do something is called by a daemon that will
- * call it again on the next frame, so a line per call buries the log that matters and a
- * silent return tells us nothing at all. One line the first time a site is reached is what
- * names the feature the system actually wanted -- which is the whole value of answering
- * "no" instead of being absent: an absent selector aborts the daemon and says nothing, an
- * answer that refuses keeps it running AND leaves its name in the log.
- *
- * And it is flushed, because the measurement says it has to be: searching every log in
- * `logs/` for four different RW_ONCE strings -- the GPU priority, the one ring, the texture
- * view, the resource ID -- finds them **zero** times, while plain printf lines from these
- * same files are in every boot. The processes that reach these sites are the ones that then
- * abort (backboardd aborted 43 times in logs/214841-run.log), and stdio to a console is
- * block-buffered, so a line written and not flushed dies with the process. That is a
- * suspicion with evidence rather than a proof -- the sites may also simply never have been
- * reached -- and the flush is what makes the next boot able to tell the two apart: a line
- * that is now still missing was never reached. One flush per site per process costs nothing;
- * a diagnostic that has never once been seen costs the whole point of writing it.
+ * Emit one flushed diagnostic line the first time a call site is reached in this process.
+ * Declining an unsupported selector keeps daemons running while recording the requested feature,
+ * and rw_print flushes immediately so lines survive if the caller subsequently aborts.
  */
 #define RW_ONCE(...)							\
 	do {								\
-		static BOOL rw_said_;					\
-									\
-		if (!rw_said_) {					\
-			rw_said_ = YES;					\
+		static int rw_said_;					\
+		if (!__atomic_exchange_n(&rw_said_, 1, __ATOMIC_RELAXED)) \
 			rw_print(__VA_ARGS__);				\
-		}							\
 	} while (0)
 
 /*
@@ -695,12 +676,12 @@ rw_pipeline_dump(void)
 #define RW_AGAIN(...)							\
 	do {								\
 		static unsigned long rw_times_;				\
-									\
-		if ((++rw_times_ & (rw_times_ - 1)) == 0) {		\
+		unsigned long rw_n_ = __atomic_add_fetch(&rw_times_, 1UL, __ATOMIC_RELAXED); \
+		if ((rw_n_ & (rw_n_ - 1)) == 0) {			\
 			rw_print(__VA_ARGS__);				\
-			if (rw_times_ > 1) {				\
+			if (rw_n_ > 1) {				\
 				rw_print("  ... and that is the %lu'th "\
-					 "time\n", rw_times_);		\
+					 "time\n", rw_n_);		\
 			}						\
 		}							\
 	} while (0)
@@ -726,17 +707,24 @@ air_dump(const void *bytes, NSUInteger length, const char *stage, const char *na
 	    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	static unsigned dumped;
 	static unsigned seen[8];
+	static pthread_mutex_t dump_lock = PTHREAD_MUTEX_INITIALIZER;
 	const unsigned char *p = bytes;
 	unsigned hash = 2166136261u;
 
-	if (bytes == NULL || length == 0 || (counted && dumped >= AIR_DUMP_MAX)) {
+	if (bytes == NULL || length == 0) {
 		return;
 	}
 	for (NSUInteger i = 0; i < length; i++) {
 		hash = (hash ^ p[i]) * 16777619u;
 	}
+	pthread_mutex_lock(&dump_lock);
+	if (counted && dumped >= AIR_DUMP_MAX) {
+		pthread_mutex_unlock(&dump_lock);
+		return;
+	}
 	for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
 		if (seen[i] == hash) {
+			pthread_mutex_unlock(&dump_lock);
 			return;
 		}
 		if (seen[i] == 0) {
@@ -745,11 +733,13 @@ air_dump(const void *bytes, NSUInteger length, const char *stage, const char *na
 		}
 	}
 	if (length > (counted ? AIR_DUMP_BYTES : AIR_HUNG_BYTES)) {
+		pthread_mutex_unlock(&dump_lock);
 		rw_print("AIRFAIL over-cap %s %s %lu bytes, the cap is %d\n", stage, name,
 		    (unsigned long)length, counted ? AIR_DUMP_BYTES : AIR_HUNG_BYTES);
 		return;
 	}
 	dumped += counted;
+	pthread_mutex_unlock(&dump_lock);
 	rw_print("AIRFAIL begin %s %s %lu bytes fnv=%08x\n", stage, name,
 	    (unsigned long)length, hash);
 	for (NSUInteger at = 0; at < length; at += 54) {

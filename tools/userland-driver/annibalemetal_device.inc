@@ -1,4 +1,5 @@
 #include <mach-o/loader.h>
+#include "annibalemetal_async_pso.inc"
 
 static void
 rw_image_uuid(const void *addr, char *out, size_t out_size)
@@ -260,11 +261,8 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
-	static SEL bitcode;
+	SEL bitcode = sel_getUid("bitcodeData");
 
-	if (bitcode == NULL) {
-		bitcode = sel_getUid("bitcodeData");
-	}
 	if (descriptor == nil) {
 		return [self fail:error with:@"no render pipeline descriptor"];
 	}
@@ -574,23 +572,26 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		static unsigned long built, reuses;
 		struct mach_timebase_info tb;
 		uint64_t us;
+		unsigned long built_now, reuses_now;
 
 		mach_timebase_info(&tb);
 		us = (mach_absolute_time() - compile_began) * tb.numer / tb.denom / 1000;
 		if (reused) {
-			++reuses;
+			reuses_now = __atomic_add_fetch(&reuses, 1UL, __ATOMIC_RELAXED);
+			built_now = __atomic_load_n(&built, __ATOMIC_RELAXED);
 		} else {
-			++built;
+			built_now = __atomic_add_fetch(&built, 1UL, __ATOMIC_RELAXED);
+			reuses_now = __atomic_load_n(&reuses, __ATOMIC_RELAXED);
 		}
 		/* Emit newly built and refused pipelines unconditionally; gate cache reuse lines
 		 * behind ANNIBALE_METAL_LOG_VERBOSE=1 so hot CoreAnimation/IconServices lookups
 		 * do not pay synchronous stdio/kern.annibale.say syscalls per reuse. */
 		if (!reused || rw_log_verbose) {
 			rw_print("render pipelines: %lu built, this one %llu us (%s %p) vertex %s "
-			         "fragment %s label %s; %lu reused\n", built, us,
+			         "fragment %s label %s; %lu reused\n", built_now, us,
 			         reused ? "reused" : render != NULL ? "ok" : "refused", (void *)render,
 			         vertex_name != NULL ? vertex_name : "(none)", fragment_name,
-			         [descriptor label] != nil ? [[descriptor label] UTF8String] : "(none)", reuses);
+			         [descriptor label] != nil ? [[descriptor label] UTF8String] : "(none)", reuses_now);
 		}
 	}
 
@@ -607,7 +608,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		 * screen-space shadows then never printed its reason at all. The first few of
 		 * every boot print outright; the powers of two after that are RW_AGAIN's. */
 		static unsigned long rw_refusals_;
-		if (++rw_refusals_ <= 16)
+		if (__atomic_add_fetch(&rw_refusals_, 1UL, __ATOMIC_RELAXED) <= 16)
 			rw_print("this render pipeline is refused: %s\n", why);
 		RW_AGAIN("this render pipeline is refused: %s\n", why);
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
@@ -676,30 +677,14 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 - (void)newRenderPipelineStateWithDescriptor:(id)descriptor
 			   completionHandler:(void (^)(id, NSError *))handler
 {
-	NSError *error = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:&error];
-
-	if (handler != NULL) {
-		handler(state, error);
-	}
-	[state release];
+	rw_async_pso_submit_render(self, descriptor, handler);
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(id)descriptor
 				     options:(NSUInteger)options
 			   completionHandler:(void (^)(id, id, NSError *))handler
 {
-	NSError *error = nil;
-	id reflection = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor
-						     options:options
-						  reflection:&reflection
-						       error:&error];
-
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+	rw_async_pso_submit_render_options(self, descriptor, options, handler);
 }
 
 /* The inherited mesh methods convert the descriptor into a regular render

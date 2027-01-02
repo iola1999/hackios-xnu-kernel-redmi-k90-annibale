@@ -549,9 +549,35 @@ int main(void) {
         for (unsigned x = 0; x < 3; ++x) assert(uvOut[2 * x] == 16 && uvOut[2 * x + 1] == 240);
     }
 
+    // 23G90 FigM2MController mirrored front-camera BGRA transfer (rotate=6 CW90, flipH=1, flipV=0 -> xform=6):
+    // top-left of upright portrait output dst(0,0) must come from top-left of landscape sensor src(0,0)
+    // (CW90 moves src(0,0) to top-right, then post-rotation flipH mirrors top-right to top-left).
+    auto * srcFrontBGRA = makeSingle(20, FOURCC('B','G','R','A'), 4, 2, 4);
+    auto * dstFrontBGRA = makeSingle(21, FOURCC('B','G','R','A'), 2, 4, 4);
+    for (uint32_t y = 0; y < 2; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            uint8_t *px = srcFrontBGRA->kpixels + srcFrontBGRA->info.offset + y * srcFrontBGRA->info.bytesPerRow + x * 4;
+            px[0] = static_cast<uint8_t>(10 + x);
+            px[1] = static_cast<uint8_t>(20 + y);
+            px[2] = static_cast<uint8_t>(30 + x * 4 + y);
+            px[3] = 255;
+        }
+    }
+    memset(rawReq, 0, sizeof(rawReq));
+    req->flags = 6ULL; /* bit 2 (Rotate90CW) | bit 1 (FlipH) */
+    assert(m2ExecuteTransfer(req, srcFrontBGRA, dstFrontBGRA, &generation, 1) == kIOReturnSuccess);
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 2; ++x) {
+            /* rotate=6 + flipH=1 -> dst(x, y) == src(y, x). */
+            const uint8_t *got = dstFrontBGRA->kpixels + dstFrontBGRA->info.offset + y * dstFrontBGRA->info.bytesPerRow + x * 4;
+            const uint8_t *exp = srcFrontBGRA->kpixels + srcFrontBGRA->info.offset + x * srcFrontBGRA->info.bytesPerRow + y * 4;
+            assert(memcmp(got, exp, 4) == 0);
+        }
+    }
+
     assert(uc->clientClose() == kIOReturnSuccess);
     uc->release();
-    for (int i = 1; i <= 19; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
+    for (int i = 1; i <= 21; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
     printf("MiniM2Scaler host test: P010->NV12, NV12->BGRA CSC, L00h half-float, ZeroFill, CW90, 444f->RGBA, "
            "unsupported refusal, BGRA->420f/420v, scaled 420f<->420v LUT, SharedEvent & AsyncCallback PASS\n");
     return 0;

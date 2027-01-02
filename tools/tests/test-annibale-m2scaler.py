@@ -12,9 +12,9 @@ SRC = ROOT / "xnu/files/iokit/Kernel/MiniM2Scaler.cpp"
 
 
 def extract_m2_helpers(text: str) -> str:
-    m_flags = re.search(r"(enum\s*\{\s*kM2FlagFlipH.*?\};)", text, re.S)
+    m_flags = re.search(r"(enum\s*\{[^}]*kM2FlagFlipH[^}]*kM2FlagRotate90.*?\};)", text, re.S)
     if not m_flags:
-        raise RuntimeError("Could not locate kM2FlagFlipH/kM2FlagRotate90 enum in MiniM2Scaler.cpp")
+        raise RuntimeError("Could not locate kM2FlagFlipV/kM2FlagFlipH/kM2FlagRotate90 enum in MiniM2Scaler.cpp")
     m_aborted = re.search(
         r"(static inline bool\s+m2Aborted\b.*?^}\s*)", text, re.S | re.M
     )
@@ -105,6 +105,66 @@ static void test_xform_1to1(uint32_t channels, bool wide, uint32_t xform) {
         } else if (xform == (kM2FlagRotate90 | kM2FlagFlipH | kM2FlagFlipV)) {
             assert(dst[0 * dstBPR + 0] == src[0 * srcBPR + (srcW - 1)]);
             assert(dst[(dstH - 1) * dstBPR + 0] == src[0 * srcBPR + 0]);
+        }
+    }
+}
+
+/* Exact 23G90 CMImaging -[FigM2MController transform:...:rotate:flipH:flipV:sync_m2m:] (0x234ea7ce4)
+ * symmetric-transform encoding and post-rotation flip reference across all 16 combinations. */
+static uint32_t fig_m2m_encode_xform(int exif_rot, bool flipH, bool flipV) {
+    uint32_t w8 = (flipV ? 1u : 0u) | (flipH ? 2u : 0u);
+    if (exif_rot == 6) return w8 | 4u;
+    if (exif_rot == 3) return w8 ^ 3u;
+    if (exif_rot == 8) return w8 ^ 7u;
+    return w8;
+}
+
+static void test_fig_m2m_all_16_orientations() {
+    static_assert(kM2FlagFlipV == 1ULL && kM2FlagFlipH == 2ULL && kM2FlagRotate90 == 4ULL,
+        "23G90 FigM2MController bit order");
+    const uint32_t srcW = 8, srcH = 6;
+    std::vector<uint8_t> src(srcW * srcH);
+    for (uint32_t y = 0; y < srcH; y++)
+        for (uint32_t x = 0; x < srcW; x++)
+            src[y * srcW + x] = static_cast<uint8_t>(y * 19u + x * 5u + 1u);
+
+    const int rotations[4] = { 1, 6, 3, 8 };
+    for (int rot : rotations) {
+        for (int fh = 0; fh <= 1; fh++) {
+            for (int fv = 0; fv <= 1; fv++) {
+                uint32_t xform = fig_m2m_encode_xform(rot, fh != 0, fv != 0);
+                bool rot90 = (rot == 6 || rot == 8);
+                uint32_t dstW = rot90 ? srcH : srcW;
+                uint32_t dstH = rot90 ? srcW : srcH;
+                std::vector<uint8_t> dst1(dstW * dstH, 0);
+                assert(m2ScalePlane(src.data(), srcW, srcH, srcW, false,
+                    dst1.data(), dstW, dstH, dstW, false, 1u,
+                    0, 0, static_cast<uint64_t>(srcW) << 16, static_cast<uint64_t>(srcH) << 16,
+                    0, 0, dstW, dstH, false, xform, nullptr, 0));
+
+                /* Also verify nearest-neighbor scaled path (2x destination) respects identical orientation. */
+                std::vector<uint8_t> dst2((dstW * 2u) * (dstH * 2u), 0);
+                assert(m2ScalePlane(src.data(), srcW, srcH, srcW, false,
+                    dst2.data(), dstW * 2u, dstH * 2u, dstW * 2u, false, 1u,
+                    0, 0, static_cast<uint64_t>(srcW) << 16, static_cast<uint64_t>(srcH) << 16,
+                    0, 0, dstW * 2u, dstH * 2u, true, xform, nullptr, 0));
+
+                for (uint32_t y = 0; y < dstH; y++) {
+                    for (uint32_t x = 0; x < dstW; x++) {
+                        /* Reference: apply Exif rotation first, then flipH / flipV in destination space. */
+                        uint32_t rx = fh ? (dstW - 1 - x) : x;
+                        uint32_t ry = fv ? (dstH - 1 - y) : y;
+                        uint32_t sx = 0, sy = 0;
+                        if (rot == 1) { sx = rx; sy = ry; }
+                        else if (rot == 6) { sx = ry; sy = srcH - 1 - rx; }
+                        else if (rot == 3) { sx = srcW - 1 - rx; sy = srcH - 1 - ry; }
+                        else { sx = srcW - 1 - ry; sy = rx; }
+                        uint8_t exp = src[sy * srcW + sx];
+                        assert(dst1[y * dstW + x] == exp);
+                        assert(dst2[(y * 2u) * (dstW * 2u) + (x * 2u)] == exp);
+                    }
+                }
+            }
         }
     }
 }
@@ -210,7 +270,8 @@ int main() {
         test_xform_1to1(2, true, xform);
     }
     test_xform_scaled_and_abort();
-    std::puts("33 MiniM2Scaler rotated biplanar YUV & abort scenarios passed");
+    test_fig_m2m_all_16_orientations();
+    std::puts("49 MiniM2Scaler rotated biplanar YUV, FigM2MController 16-orientation & abort scenarios passed");
     return 0;
 }
 """

@@ -984,6 +984,7 @@ int main(int argc, char **argv)
 	else if (strncmp(name, "raw-", 4) == 0) raw_count_check(s, name);
 	else if (strncmp(name, "wire-", 5) == 0) {
 #ifndef IRIS_LEGACY_WIRE
+		if (strncmp(name, "wire-display-order-", 19) == 0) s->display_order = true;
 		if (strncmp(name, "wire-psc-", 9) == 0) output_wire_check(s, argv[3]); else
 #endif
 		wire_check(s, argv[3]);
@@ -1094,6 +1095,43 @@ int main(int argc, char **argv)
 	else if (strcmp(name, "range-reject") == 0) {
 		s->width = s->height = 4096;
 		assert(iris_hfi_session_open(s) == EOPNOTSUPP && alloc_calls == 0 && tx_size == 0);
+	}
+	else if (strcmp(name, "display-order-ioctl") == 0) {
+		memset(s, 0, sizeof(*s));
+		struct proc caller = { .pid = 505 };
+		struct iris_encoder_params bad_enc = {
+			.session = { IRIS_CODEC_H264 | IRIS_CODEC_FLAG_DISPLAY_ORDER, 640, 480, 0 },
+			.bitrate = 4000000, .fps = 30, .key_interval = 60,
+		};
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&bad_enc, 0, &caller) == EINVAL);
+		struct iris_session_params sp = { IRIS_CODEC_H264 | IRIS_CODEC_FLAG_DISPLAY_ORDER, 640, 480, 0 };
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp, 0, &caller) == 0 && sp.session_id == 1);
+		assert(s->active && s->codec_type == IRIS_CODEC_H264 && s->display_order);
+		/* Drive B-frame display-order reorder: I0 (tag 1), P3 (tag 2 -> NEED_MORE), B1 (tag 3), B2 (tag 4 -> emits 4 then 2). */
+		uint8_t bs[32] = { 0, 0, 0, 1, 0x65 };
+		uint8_t ybuf[640 * 480], uvbuf[640 * 240];
+		automatic_psc = automatic_input = automatic_raw = true;
+		struct iris_decode_frame f1 = { .session_id = 1, .input_len = 32, .input_user_addr = (uintptr_t)bs,
+			.in_tag = 1, .out_user_y = (uintptr_t)ybuf, .out_user_uv = (uintptr_t)uvbuf, .out_stride = 640 };
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&f1, 0, &caller) == 0);
+		/* automatic_raw emitted 0x2345 on initial queue; now test explicit P3 hold & B1/B2+P3 display-order tags. */
+		automatic_raw = false;
+		struct iris_decode_frame p3 = f1; p3.in_tag = 2; p3.flags = 0;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&p3, 0, &caller) == 0);
+		assert(p3.flags == IRIS_FRAME_NEED_MORE && p3.out_tag == 0);
+		emit_buffer(s->wire_session_id, 2, 2, 1, s->raw[1].iova, s->raw[1].size, s->raw[1].size, 3, 0);
+		struct iris_decode_frame b1 = f1; b1.in_tag = 3; b1.flags = 0;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&b1, 0, &caller) == 0);
+		assert(b1.flags == IRIS_FRAME_DECODED && b1.out_tag == 3);
+		emit_buffer(s->wire_session_id, 2, 2, 2, s->raw[2].iova, s->raw[2].size, s->raw[2].size, 4, 0);
+		emit_buffer(s->wire_session_id, 2, 2, 3, s->raw[3].iova, s->raw[3].size, s->raw[3].size, 2, 0);
+		struct iris_decode_frame b2 = f1; b2.in_tag = 4; b2.flags = 0;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&b2, 0, &caller) == 0);
+		assert(b2.flags == IRIS_FRAME_DECODED && b2.out_tag == 4);
+		struct iris_decode_frame poll = f1; poll.input_len = 0; poll.in_tag = 0; poll.flags = IRIS_FRAME_POLL;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&poll, 0, &caller) == 0);
+		assert(poll.flags == IRIS_FRAME_DECODED && poll.out_tag == 2);
+		assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sp.session_id, 0, &caller) == 0);
 	}
 	else if (strncmp(name, "sizes-", 6) == 0) {
 		size_t n; uint8_t *blob = read_blob(argv[3], &n); assert(n == 48);

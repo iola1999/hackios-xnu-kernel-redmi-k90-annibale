@@ -31,16 +31,19 @@ static unsigned
 rw_pipe_idle_max(void)
 {
 	static int configured = -1;
+	int val = __atomic_load_n(&configured, __ATOMIC_RELAXED);
 
-	if (configured < 0) {
+	if (val < 0) {
 		const char *env = getenv("ANNIBALE_PIPE_IDLE_MAX");
+		int parsed = env != NULL ? atoi(env) : RW_PIPE_IDLE_MAX;
 
-		configured = env != NULL ? atoi(env) : RW_PIPE_IDLE_MAX;
-		if (configured < 1) {
-			configured = 1;
+		if (parsed < 1) {
+			parsed = 1;
 		}
+		__atomic_store_n(&configured, parsed, __ATOMIC_RELAXED);
+		val = parsed;
 	}
-	return (unsigned)configured;
+	return (unsigned)val;
 }
 
 struct rw_pipe_entry {
@@ -300,10 +303,9 @@ rw_pipe_release(struct rwa_render *render)
 		/* eviction is the prewarm's failure mode made visible: a replayed pipeline
 		 * destroyed before its first real request means the cap is under the working
 		 * set, and the build it saved happens again after all */
-		static BOOL said_evict;
+		static int said_evict;
 
-		if (!said_evict) {
-			said_evict = YES;
+		if (!__atomic_exchange_n(&said_evict, 1, __ATOMIC_RELAXED)) {
 			rw_print("pipeline cache: more than %u idle pipelines, evicting the oldest; "
 				 "ANNIBALE_PIPE_IDLE_MAX raises the cap\n", rw_pipe_idle_max());
 		}
@@ -375,11 +377,7 @@ static void
 rw_compute_pipe_key_nsdata(unsigned char key[CC_SHA256_DIGEST_LENGTH], NSData *air,
 			   const char *entry_name)
 {
-	static Class mutable_data_cls;
-	if (mutable_data_cls == Nil)
-		mutable_data_cls = [NSMutableData class];
-
-	if ([air isKindOfClass:mutable_data_cls]) {
+	if ([air isKindOfClass:[NSMutableData class]]) {
 		rw_compute_pipe_key(key, [air bytes], [air length], entry_name);
 		return;
 	}

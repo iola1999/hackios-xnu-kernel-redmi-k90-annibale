@@ -384,30 +384,14 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 - (void)newComputePipelineStateWithFunction:(id)function
 			  completionHandler:(void (^)(id, NSError *))handler
 {
-	NSError *error = nil;
-	id state = [self newComputePipelineStateWithFunction:function error:&error];
-
-	if (handler != NULL) {
-		handler(state, error);
-	}
-	[state release];
+	rw_async_pso_submit_compute_function(self, function, handler);
 }
 
 - (void)newComputePipelineStateWithDescriptor:(id)descriptor
 				      options:(NSUInteger)options
 			    completionHandler:(void (^)(id, id, NSError *))handler
 {
-	NSError *error = nil;
-	id reflection = nil;
-	id state = [self newComputePipelineStateWithDescriptor:descriptor
-						      options:options
-						   reflection:&reflection
-							error:&error];
-
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+	rw_async_pso_submit_compute_options(self, descriptor, options, handler);
 }
 
 - (id)newComputePipelineStateWithFunction:(id)function error:(NSError **)error
@@ -430,11 +414,8 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
  * cannot drift apart. */
 - (id)pipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
-	static SEL bitcode;
+	SEL bitcode = sel_getUid("bitcodeData");
 
-	if (bitcode == NULL) {
-		bitcode = sel_getUid("bitcodeData");
-	}
 	if (function == nil) {
 		return [self fail:error with:@"the descriptor has no compute function"];
 	}

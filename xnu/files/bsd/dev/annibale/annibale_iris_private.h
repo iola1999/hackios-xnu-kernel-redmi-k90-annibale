@@ -469,6 +469,7 @@ struct iris_session {
 	uint32_t            fps_counted;
 	uint64_t            fps_window_us;
 	bool                fps_measured;
+	bool                display_order;
 	bool                input_no_output;
 	uint8_t             noshow_head;
 	uint64_t            noshow_tags[8];

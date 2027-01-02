@@ -927,7 +927,7 @@ iris_hfi_session_open(struct iris_session *s)
 	    !pkt_add_u32(&b, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
 	    HFI_PORT_BITSTREAM, (s->width << 16) | s->height) ||
 	    !pkt_add_u32(&b, HFI_PROP_DECODE_ORDER_OUTPUT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
-	    HFI_PORT_BITSTREAM, 1u) ||
+	    HFI_PORT_BITSTREAM, s->display_order ? 0u : 1u) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,
 	    HFI_PORT_NONE, 1u) ||
 	    (s->intern_comv.size != 0u &&

@@ -32,7 +32,7 @@ def header(sid, hid, packets):
                        len(packets)) + b''.join(packets)
 
 
-def expected_open(row):
+def expected_open(row, display_order=False):
     hid, pid = 1000, 2000
     result = bytearray()
 
@@ -50,7 +50,7 @@ def expected_open(row):
     message(101, [(0x03000100, 0, 9, 0, u32(1 if row['codec'] == 1 else 3)),
                   (0x03000168, 0, 1, 1, u32(0)),
                   (0x03000103, 0, 1, 1, u32(640 << 16 | 480)),
-                  (0x0300015b, 0, 1, 1, u32(1)),
+                  (0x0300015b, 0, 1, 1, u32(0 if display_order else 1)),
                   (0x0300010a, 0, 1, 0, u32(1)),
                   (0x03000193, 0, 1, 1, u32(8))])
     addresses = []
@@ -219,6 +219,9 @@ def write_fixtures(directory):
         wire = directory / f'open-{codec}.bin'
         wire.write_bytes(expected_open(rows[codec]))
         cases.append((f"wire-{'h264' if codec == 1 else 'hevc'}", path, wire))
+        disp_wire = directory / f'open-disp-{codec}.bin'
+        disp_wire.write_bytes(expected_open(rows[codec], display_order=True))
+        cases.append((f"wire-display-order-{'h264' if codec == 1 else 'hevc'}", path, disp_wire))
         output = directory / f'psc-wire-{codec}.bin'
         output.write_bytes(expected_open(rows[codec]) + expected_output(rows[codec]))
         cases.append((f"wire-psc-{'h264' if codec == 1 else 'hevc'}", path, output))
@@ -237,6 +240,7 @@ def write_fixtures(directory):
         cases.append((f'stage-{codec}-{width}-{height}', default, expected))
     cases.append(('stage-wire', default, expected))
     names = ['close-success', 'tlb-failure', 'input-immutable', 'output-copy', 'decode-psc',
+             'display-order-ioctl',
              'input-order-raw-first', 'input-order-multiple-raw-first', 'input-order-missing',
              'input-order-wrong-sid', 'input-order-wrong-index',
              'alloc-clean', 'alloc-retained', 'open-caller-retained', 'close-caller-retained',
@@ -426,7 +430,7 @@ def mutations():
         '\t    port, payload, (count + 1u) * sizeof(uint32_t))) return false;\n')
     decode_order = (
         '\t    !pkt_add_u32(&b, HFI_PROP_DECODE_ORDER_OUTPUT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32,\n'
-        '\t    HFI_PORT_BITSTREAM, 1u) ||\n')
+        '\t    HFI_PORT_BITSTREAM, s->display_order ? 0u : 1u) ||\n')
     variants = {
         'decode_order_property': (PRIVATE, '#define HFI_PROP_DECODE_ORDER_OUTPUT',
                                   '#define HFI_PROP_PICTURE_TYPE', '0x0300015bu', '0x0300015cu',
@@ -438,7 +442,11 @@ def mutations():
                              decode_order, decode_order.replace('HFI_PORT_BITSTREAM,', 'HFI_PORT_RAW,'),
                              ['wire-h264', 'wire-hevc']),
         'decode_order_value': (HFI, 'int\niris_hfi_session_open', 'static int\niris_copy_decoded',
-                              decode_order, decode_order.replace('1u)', '0u)'), ['wire-h264', 'wire-hevc']),
+                              decode_order, decode_order.replace('s->display_order ? 0u : 1u)', '0u)'),
+                              ['wire-h264', 'wire-hevc']),
+        'display_order_ignored': (HFI, 'int\niris_hfi_session_open', 'static int\niris_copy_decoded',
+                                 decode_order, decode_order.replace('s->display_order ? 0u : 1u)', '1u)'),
+                                 ['wire-display-order-h264', 'wire-display-order-hevc']),
         'decode_order_missing': (HFI, 'int\niris_hfi_session_open', 'static int\niris_copy_decoded',
                                 decode_order, '', ['wire-h264', 'wire-hevc']),
         'corrupt_info_ignored': (HFI, 'static int\niris_dispatch_message', 'static int\niris_receive',
@@ -586,7 +594,7 @@ def mutations():
                                 '!s->drain_last || ', '', ['drain-ack-only']),
         'drain_input_required': (HFI, 'static int\niris_finish_drain', 'static int\niris_collect_output',
                                  ' || s->input_queued', '', ['drain-last-input-held']),
-        'iova_ranges': (HFI, 'static int\niris_alloc_session_buffers', 'enum {',
+        'iova_ranges': (HFI, 'static int\niris_alloc_session_buffers', 'static bool\niris_subscribe_port',
                         'total > IRIS_IOVA_SESSION_STRIDE ||\n\t    '
                         '(uint64_t)s->raw_frame_size * IRIS_RAW_POOL_COUNT > IRIS_IOVA_RAW_SESSION_STRIDE',
                         'false', ['sizes-h264-4096x4096']),

@@ -1,3 +1,9 @@
+static uint64_t
+rw_mesa_buffer_iova(struct rwa_buffer *buf)
+{
+	return (buf != NULL && mesa.buffer_gpu_address != NULL) ? mesa.buffer_gpu_address(buf) : 0;
+}
+
 @implementation AnnibaleMetalBuffer
 
 + (instancetype)allocWithZone:(NSZone *)zone
@@ -44,6 +50,7 @@
 		_owner = device;
 		_length = length;
 		_contents = mesa.buffer_map(_mesa);
+		_iova = rw_mesa_buffer_iova(_mesa);
 		return self;
 	}
 	if (gpu == IO_OBJECT_NULL || length == 0) {
@@ -115,7 +122,7 @@
 		return nil;
 	}
 	if (own != NULL)
-		_mesa = own, _owner = device, _length = length, _contents = (void *)bytes;
+		_mesa = own, _owner = device, _length = length, _contents = (void *)bytes, _iova = rw_mesa_buffer_iova(own);
 	else if (bytes != NULL && _contents != NULL)
 		memcpy(_contents, bytes, length);
 	if (own == NULL && _mesa != NULL && mesa.buffer_set_mirror != NULL) mesa.buffer_set_mirror(_mesa, (void *)bytes);
@@ -180,6 +187,7 @@
 	_owner = device;
 	_length = alloc_size;
 	_contents = base != NULL ? base : mesa.buffer_map(own);
+	_iova = rw_mesa_buffer_iova(own);
 	_iosurface = CFRetain(surface);
 	return self;
 }

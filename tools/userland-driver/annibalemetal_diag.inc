@@ -61,10 +61,10 @@ static bool
 rw_sync_draws(void)
 {
 	static int on = -1;
-
-	if (on < 0)
-		on = getenv("ANNIBALE_SYNC_DRAWS") != NULL;
-	return on != 0;
+	int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+	if (v < 0)
+		__atomic_store_n(&on, (v = getenv("ANNIBALE_SYNC_DRAWS") != NULL), __ATOMIC_RELAXED);
+	return v != 0;
 }
 
 /*
@@ -86,10 +86,10 @@ static bool
 rw_gpu_yield(void)
 {
 	static int on = -1;
-
-	if (on < 0)
-		on = getenv("ANNIBALE_GPU_NO_YIELD") == NULL;
-	return on != 0;
+	int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+	if (v < 0)
+		__atomic_store_n(&on, (v = getenv("ANNIBALE_GPU_NO_YIELD") == NULL), __ATOMIC_RELAXED);
+	return v != 0;
 }
 
 /* A dispatch smaller than this is never cut into pieces, and a commit whose compute
@@ -200,10 +200,10 @@ static bool
 rw_one_sample(void)
 {
 	static int on = -1;
-
-	if (on < 0)
-		on = getenv("ANNIBALE_MSAA") == NULL;
-	return on != 0;
+	int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+	if (v < 0)
+		__atomic_store_n(&on, (v = getenv("ANNIBALE_MSAA") == NULL), __ATOMIC_RELAXED);
+	return v != 0;
 }
 
 /* Global sync retains the vertex/fragment modules passed to the compiler for failure dumps.
@@ -1231,30 +1231,13 @@ rw_audit_commit_end(unsigned commit)
 
 
 /*
- * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
- * the call site, which is the difference between this and RW_AGAIN above.
- *
- * These lines are the measurement this driver exists to make, and they repeat enormously:
- * the window server built 127 pipelines in logs/080121-run.log and printed 240 attachment
- * lines, and there were THIRTEEN DISTINCT ONES among them. One boot of Resident Evil 4
- * would be a different order of magnitude -- 7 879 modules in its library -- and the
- * loader keeps the first 256 KB of a log and the last megabyte and drops the middle, which
- * is how 862 identical drawable refusals once pushed out the lines saying whether the game
- * had launched at all.
- *
- * So a line is printed the first time its exact content is seen and then on powers of two
- * of that content's own count, carrying the count. RW_AGAIN cannot do this: its counter is
- * per call site, so it would have suppressed twelve of those thirteen as if they were
- * repetitions of the first.
- *
- * Returns whether it printed, so the caller can attach the pipeline's LABEL to a line that
- * is new -- the label is what names the blend mode, and one per distinct configuration is
- * the whole of what it has to say.
- *
- * 32 entries is more than twice the thirteen a whole boot of the compositor produced, and
- * past it every further distinct line shares one counter rather than being dropped: a table
- * that silently stopped reporting would be the same instrument failure as the flood.
+ * Blend configuration logging deduplicated by attachment content rather than call site:
+ * prints on first occurrence and powers of two per distinct (attachment, format, blend) tuple,
+ * sharing a single overflow counter beyond 32 distinct entries, and returns whether it printed
+ * so the caller can log the first pipeline label for each distinct blend configuration.
  */
+static pthread_mutex_t rw_blend_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static bool
 rw_blend_line(unsigned attachment, unsigned format, const struct rwa_color_blend *b)
 {
@@ -1265,8 +1248,10 @@ rw_blend_line(unsigned attachment, unsigned format, const struct rwa_color_blend
 	} seen[32];
 	static unsigned nseen;
 	static unsigned long beyond;
-	unsigned long *times = NULL;
+	unsigned long *times = NULL, n;
+	bool beyond_cap;
 
+	pthread_mutex_lock(&rw_blend_log_lock);
 	for (unsigned i = 0; i < nseen; i++) {
 		if (seen[i].attachment == attachment && seen[i].format == format &&
 		    memcmp(&seen[i].b, b, sizeof(*b)) == 0) {
@@ -1281,22 +1266,22 @@ rw_blend_line(unsigned attachment, unsigned format, const struct rwa_color_blend
 		times = &seen[nseen].times;
 		nseen++;
 	}
-	if (times == NULL) {
+	if (times == NULL)
 		times = &beyond;
-	}
-	if ((++*times & (*times - 1)) != 0) {
+	n = ++*times;
+	beyond_cap = (times == &beyond);
+	pthread_mutex_unlock(&rw_blend_log_lock);
+	if ((n & (n - 1)) != 0)
 		return false;
-	}
 	rw_print("blend: attachment %u format %u blend %u rgb %u/%u op %u alpha %u/%u op %u "
 	         "writeMask 0x%x\n", attachment, format, b->blending_enabled,
 	         b->source_rgb_blend_factor, b->destination_rgb_blend_factor,
 	         b->rgb_blend_operation, b->source_alpha_blend_factor,
 	         b->destination_alpha_blend_factor, b->alpha_blend_operation, b->write_mask);
-	if (*times > 1) {
+	if (n > 1)
 		rw_print("  ... and that is the %lu'th pipeline asking for exactly that%s\n",
-		         *times, times == &beyond ? ", counting every configuration past the "
-		                                    "thirty-two this keeps apart" : "");
-	}
+		         n, beyond_cap ? ", counting every configuration past the "
+		                         "thirty-two this keeps apart" : "");
 	return true;
 }
 
@@ -1307,8 +1292,9 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
 	static struct { unsigned enabled, masks; unsigned long times; } seen[16];
 	static unsigned nseen;
 	static unsigned long beyond;
-	unsigned long *times = NULL;
+	unsigned long *times = NULL, n;
 
+	pthread_mutex_lock(&rw_blend_log_lock);
 	for (unsigned i = 0; i < nseen; i++) {
 		if (seen[i].enabled == enabled_mask && seen[i].masks == write_masks) {
 			times = &seen[i].times;
@@ -1321,16 +1307,15 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
 		times = &seen[nseen].times;
 		nseen++;
 	}
-	if (times == NULL) {
+	if (times == NULL)
 		times = &beyond;
-	}
-	if ((++*times & (*times - 1)) != 0) {
+	n = ++*times;
+	pthread_mutex_unlock(&rw_blend_log_lock);
+	if ((n & (n - 1)) != 0)
 		return;
-	}
 	rw_print("blend: the library blends attachments 0x%x and writes 0x%08x (four Gallium "
 	         "bits per attachment, R 0x1 .. A 0x8)\n", enabled_mask, write_masks);
-	if (*times > 1) {
-		rw_print("  ... and that is the %lu'th pipeline it made that of\n", *times);
-	}
+	if (n > 1)
+		rw_print("  ... and that is the %lu'th pipeline it made that of\n", n);
 }
 

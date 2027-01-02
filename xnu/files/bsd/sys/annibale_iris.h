@@ -19,6 +19,10 @@
 #define IRIS_CODEC_MASK_VP9     (1u << IRIS_CODEC_VP9)
 #define IRIS_CODEC_MASK_AV1     (1u << IRIS_CODEC_AV1)
 
+/* Optional IRIS_IOC_OPEN_SESSION codec_type flag requesting DPB display-order output
+ * (HFI_PROP_DECODE_ORDER_OUTPUT = 0) for asynchronous reordering VideoToolbox sessions. */
+#define IRIS_CODEC_FLAG_DISPLAY_ORDER 0x80000000u
+
 #define IRIS_INFO_DEV_PRESENT   0x01u
 #define IRIS_INFO_FW_PRESENT    0x02u
 #define IRIS_INFO_HW_READY      0x04u

@@ -56,7 +56,12 @@ iris_validate_open_caps(const struct iris_session_params *params, const struct i
     const struct iris_codec_caps **caps_out)
 {
 	bool is_enc = (enc != NULL);
-	const struct iris_codec_caps *caps = iris_find_codec_caps(params->codec_type, is_enc);
+	if (is_enc && (params->codec_type & IRIS_CODEC_FLAG_DISPLAY_ORDER) != 0u) {
+		return EINVAL;
+	}
+	uint32_t raw_codec = is_enc ? params->codec_type :
+	    (params->codec_type & ~IRIS_CODEC_FLAG_DISPLAY_ORDER);
+	const struct iris_codec_caps *caps = iris_find_codec_caps(raw_codec, is_enc);
 	if (caps == NULL) {
 		return EINVAL;
 	}

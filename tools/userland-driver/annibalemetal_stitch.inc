@@ -16,10 +16,12 @@
  * what RenderBox sends.
  */
 
+#include <stdatomic.h>
+
 #define RW_STITCH_DUMPS 64
 #define RW_STITCH_DEPTH 6
 
-static unsigned rw_stitch_dumps;
+static _Atomic unsigned rw_stitch_dumps;
 
 static BOOL
 rw_stitch_skip_property(const char *name)
@@ -121,8 +123,11 @@ rw_stitch_dump_begin(const char *what)
 	if (!rw_log_verbose || rw_stitch_dumps >= RW_STITCH_DUMPS) {
 		return NO;
 	}
-	rw_stitch_dumps++;
-	rw_print("stitch: begin %s (%u of at most %u)\n", what, rw_stitch_dumps, RW_STITCH_DUMPS);
+	unsigned n = ++rw_stitch_dumps;
+	if (n > RW_STITCH_DUMPS) {
+		return NO;
+	}
+	rw_print("stitch: begin %s (%u of at most %u)\n", what, n, RW_STITCH_DUMPS);
 	return YES;
 }
 

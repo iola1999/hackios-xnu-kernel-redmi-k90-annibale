@@ -811,14 +811,15 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 			       (unsigned long)[d width], (unsigned long)[d height],
 			       sw.red, sw.green, sw.blue, sw.alpha];
 	}
+	NSUInteger baseUsage = MTLTextureUsageShaderRead |
+			       (baseFmt != MTLPixelFormatA8Unorm ? MTLTextureUsageRenderTarget : 0) |
+			       MTLTextureUsagePixelFormatView |
+			       (shaderWriteOk ? MTLTextureUsageShaderWrite : 0);
 	before = [shared objectForKey:key];
 	if (before != nil &&
 	    ([before usage] == 0 ||
 	     (usage != 0 ? ([before usage] & usage) == usage :
-	      (([before usage] & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-				  MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)) ==
-	       (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-		MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView))))) {
+	      (([before usage] & baseUsage) == baseUsage)))) {
 		canonical = [before retain];
 		pthread_mutex_unlock(&shared_lock);
 		if (needView) {
@@ -843,9 +844,6 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 		[desc setSwizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
 							       MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha)];
 	}
-	NSUInteger baseUsage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
-			       MTLTextureUsagePixelFormatView |
-			       (shaderWriteOk ? MTLTextureUsageShaderWrite : 0);
 	[desc setUsage:usage == 0 ? 0 : (usage | (before != nil ? [before usage] : baseUsage))];
 	if (before != nil && [before buffer] != nil &&
 	    [before bufferOffset] == selected->offset && [before bufferBytesPerRow] == row) {
@@ -1103,6 +1101,19 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 		[(id)surfTex performSelector:@selector(annibaleApplyDescriptorSwizzle:) withObject:d];
 	}
 	return surfTex;
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d
+		     iosurface:(void *)s
+			 plane:(NSUInteger)p
+			 slice:(NSUInteger)slice
+{
+	if (slice != 0) {
+		RW_ONCE("IOSurface texture import for non-zero slice (%lu) is not supported\n",
+			(unsigned long)slice);
+		return nil;
+	}
+	return [self newTextureWithDescriptor:d iosurface:s plane:p];
 }
 
 @end

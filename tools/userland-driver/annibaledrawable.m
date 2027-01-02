@@ -370,6 +370,7 @@ struct ann_format {
 };
 
 static const struct ann_format ann_formats[] = {
+	{   1, 'A008', 1, 0, "MTLPixelFormatA8Unorm" },
 	{  10, 'A008', 1, 0, "MTLPixelFormatR8Unorm" },
 	{  11, 'A008', 1, 0, "MTLPixelFormatR8Unorm_sRGB" },
 	{  12, 'A008', 1, 0, "MTLPixelFormatR8Snorm" },
@@ -381,6 +382,7 @@ static const struct ann_format ann_formats[] = {
 	{  24, 'L016', 2, 0, "MTLPixelFormatR16Sint" },
 	{  25, 'L00h', 2, 0, "MTLPixelFormatR16Float" },
 	{  30, 'LA08', 2, 0, "MTLPixelFormatRG8Unorm" },
+	{  31, 'LA08', 2, 0, "MTLPixelFormatRG8Unorm_sRGB" },
 	{  32, 'LA08', 2, 0, "MTLPixelFormatRG8Snorm" },
 	{  33, 'LA08', 2, 0, "MTLPixelFormatRG8Uint" },
 	{  34, 'LA08', 2, 0, "MTLPixelFormatRG8Sint" },
@@ -554,8 +556,8 @@ ann_surface_plane(void *iosurface, unsigned long plane, const struct ann_texture
 	unsigned bpp, view_bpp;
 	if ((fourcc == '420v' || fourcc == '420f') && planes == 2) {
 		unsigned pf = want->pixel_format;
-		bool native_p0 = plane == 0 && (pf == 10 || pf == 12 || pf == 13 || pf == 14);
-		bool native_p1 = plane == 1 && (pf == 30 || pf == 32 || pf == 33 || pf == 34);
+		bool native_p0 = plane == 0 && (pf == 1 || pf == 10 || pf == 11 || pf == 12 || pf == 13 || pf == 14);
+		bool native_p1 = plane == 1 && (pf == 30 || pf == 31 || pf == 32 || pf == 33 || pf == 34);
 		/* VTMetalTransferSession reads NV12 through integer aliases of the same byte
 		 * layout: one R16Uint texel covers one interleaved CbCr element, and one
 		 * R32Uint texel covers four consecutive luma bytes. The 1x1 compute pass
@@ -564,12 +566,24 @@ ann_surface_plane(void *iosurface, unsigned long plane, const struct ann_texture
 		bool alias_p0 = plane == 0 && pf == 53;
 		bool alias_p1 = plane == 1 && (pf == 23 || pf == 53);
 		if (!native_p0 && !native_p1 && !alias_p0 && !alias_p1 && pf != 80 && pf != 123) {
-			ann_say(why, why_size, "NV12 plane %lu requires Metal format %u/uint, integer alias %u, or packed BGRA8/RGBA32Uint; requested %u",
-			    plane, plane == 0 ? 10u : 30u, plane == 0 ? 53u : 23u, pf);
+			ann_say(why, why_size, "NV12 plane %lu requires Metal format %s, integer alias %u, or packed BGRA8/RGBA32Uint; requested %u",
+			    plane, plane == 0 ? "1 or 10..14" : "30..34", plane == 0 ? 53u : 23u, pf);
 			return -1;
 		}
 		bpp = plane == 0 ? 1 : 2;
 		view_bpp = pf == 123 ? 16 : ((pf == 80 || pf == 53) ? 4 : bpp);
+	} else if ((fourcc == 'y420' || fourcc == 'f420') && planes == 3) {
+		/* I420 / YUV420p: plane 0 is full-resolution Y, plane 1 is Cb, plane 2 is Cr (1 byte each). */
+		unsigned pf = want->pixel_format;
+		bool native_p = (pf == 1 || pf == 10 || pf == 11 || pf == 12 || pf == 13 || pf == 14);
+		bool alias_p = (pf == 53 || pf == 80 || pf == 123);
+		if (!native_p && !alias_p) {
+			ann_say(why, why_size, "I420 plane %lu requires Metal format 1 or 10..14, integer alias 53, or packed BGRA8/RGBA32Uint; requested %u",
+			    plane, pf);
+			return -1;
+		}
+		bpp = 1;
+		view_bpp = pf == 123 ? 16 : ((pf == 80 || pf == 53) ? 4 : 1);
 	} else if (fourcc == '_RB4' && planes == 2) {
 		/* RGB8_444_2P: plane 0 is G (R8), plane 1 is B, R (RG8), both full size. */
 		unsigned pixel_format = plane == 0 ? 10 : 30;

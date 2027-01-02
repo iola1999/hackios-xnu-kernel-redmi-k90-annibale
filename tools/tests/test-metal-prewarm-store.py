@@ -846,6 +846,8 @@ def main() -> int:
         build_and_run(store, policy.replace(old, new, 1), yield_fn, False, name)
 
     print("ALL PREWARM STORE TESTS & MUTATIONS PASSED")
+    race_script = Path(__file__).resolve().with_name("test-metal-prewarm-prune-race.py")
+    subprocess.run(["python3", str(race_script)], check=True)
     return 0
 
 

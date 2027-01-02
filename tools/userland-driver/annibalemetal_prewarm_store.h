@@ -252,6 +252,95 @@ rw_prewarm_ensure_dirs(const char *root, const char *prog_safe)
 	return true;
 }
 
+static inline void
+rw_prewarm_stat_mtime(const struct stat *st, time_t *sec_out, int64_t *nsec_out)
+{
+	*sec_out = st->st_mtime;
+#if defined(__APPLE__)
+	*nsec_out = (int64_t)st->st_mtimespec.tv_nsec;
+#else
+	*nsec_out = (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static inline bool
+rw_prewarm_same_file_version(const struct stat *st, dev_t dev, ino_t ino,
+    time_t mtime_sec, int64_t mtime_nsec)
+{
+	time_t cur_sec = 0;
+	int64_t cur_nsec = 0;
+	rw_prewarm_stat_mtime(st, &cur_sec, &cur_nsec);
+	return st->st_dev == dev && st->st_ino == ino &&
+	    cur_sec == mtime_sec && cur_nsec == mtime_nsec;
+}
+
+static inline int
+rw_prewarm_flock_retry(int fd, int op)
+{
+	int rc;
+	do {
+		rc = flock(fd, op);
+	} while (rc != 0 && errno == EINTR);
+	return rc;
+}
+
+/*
+ * Open a lock file under state/ using O_RDONLY so cross-UID callers succeed
+ * even before the creator's fchmod(0666) completes under a restrictive umask.
+ * BSD/XNU flock(2) operates on open file descriptions without requiring FWRITE.
+ */
+static inline int
+rw_prewarm_open_state_lock(const char *root, const char *name, bool create, int flock_op)
+{
+	char path[PATH_MAX];
+	if (snprintf(path, sizeof(path), "%s/state/%s", root, name) >= (int)sizeof(path)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0);
+	int fd;
+	do {
+		fd = create ? open(path, flags, 0666) : open(path, flags);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		return -1;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		errno = EINVAL;
+		return -1;
+	}
+	if (create) {
+		(void)fchmod(fd, 0666);
+	}
+	if (flock_op != 0 && rw_prewarm_flock_retry(fd, flock_op) != 0) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	return fd;
+}
+
+static inline bool
+rw_prewarm_pruner_active(const char *root)
+{
+	int fd = rw_prewarm_open_state_lock(root, ".prune.active", false, 0);
+	if (fd < 0) {
+		return errno != ENOENT;
+	}
+	bool active = true;
+	if (rw_prewarm_flock_retry(fd, LOCK_SH | LOCK_NB) == 0) {
+		(void)rw_prewarm_flock_retry(fd, LOCK_UN);
+		active = false;
+	} else if (errno == EWOULDBLOCK) {
+		active = true;
+	}
+	close(fd);
+	return active;
+}
+
 static inline bool
 rw_prewarm_atomic_write(const char *path, const void *data, size_t len, bool do_fsync)
 {
@@ -744,6 +833,51 @@ rw_prewarm_refresh_entry(const char *path, const uint8_t *record, size_t len)
 	return same;
 }
 
+/*
+ * Advance (st_dev, st_ino, st_mtimespec) after an entry has already been
+ * published while a concurrent pruner holds .prune.active. Falls back to
+ * atomic replacement (distinct st_ino while old link still exists) if
+ * UTIME_NOW lands in the same clock tick or fails across UIDs.
+ */
+static inline bool
+rw_prewarm_bump_file(const char *path, const void *data, size_t len)
+{
+	struct stat before;
+	if (lstat(path, &before) != 0 || !S_ISREG(before.st_mode) ||
+	    (uint64_t)before.st_size != (uint64_t)len) {
+		return rw_prewarm_atomic_write(path, data, len, false);
+	}
+	time_t bsec = 0;
+	int64_t bnsec = 0;
+	rw_prewarm_stat_mtime(&before, &bsec, &bnsec);
+	if (utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW) == 0) {
+		struct stat after;
+		if (lstat(path, &after) == 0 && S_ISREG(after.st_mode) &&
+		    (uint64_t)after.st_size == (uint64_t)len &&
+		    !rw_prewarm_same_file_version(&after, before.st_dev,
+		    before.st_ino, bsec, bnsec)) {
+			return true;
+		}
+	}
+	return rw_prewarm_atomic_write(path, data, len, false);
+}
+
+static inline bool
+rw_prewarm_bump_blob(const char *root, const uint8_t sha[RW_PREWARM_SHA_BYTES],
+    const void *data, size_t len)
+{
+	if (data == NULL || len == 0 || len > RW_PREWARM_MAX_BLOB) {
+		return len == 0;
+	}
+	char hex[RW_PREWARM_HEX_LEN];
+	char path[PATH_MAX];
+	rw_prewarm_hex_encode(sha, hex);
+	if (snprintf(path, sizeof(path), "%s/blobs/%s", root, hex) >= (int)sizeof(path)) {
+		return false;
+	}
+	return rw_prewarm_bump_file(path, data, len);
+}
+
 static inline bool
 rw_prewarm_entry_write(const char *root, const char *prog,
     const uint8_t key[RW_PREWARM_SHA_BYTES],
@@ -754,7 +888,9 @@ rw_prewarm_entry_write(const char *root, const char *prog,
 {
 	if (root == NULL || shape == NULL || shape_size == 0 ||
 	    num_linked > RW_PREWARM_MAX_LINKED ||
-	    vair_len > RW_PREWARM_MAX_BLOB || fair_len > RW_PREWARM_MAX_BLOB) {
+	    vair_len > RW_PREWARM_MAX_BLOB || fair_len > RW_PREWARM_MAX_BLOB ||
+	    (vair_len != 0 && vair == NULL) || (fair_len != 0 && fair == NULL) ||
+	    (num_linked != 0 && linked == NULL)) {
 		return false;
 	}
 	char prog_safe[RW_PREWARM_PROG_MAX];
@@ -763,20 +899,12 @@ rw_prewarm_entry_write(const char *root, const char *prog,
 		return false;
 	}
 
-	uint8_t vsha[RW_PREWARM_SHA_BYTES] = { 0 };
-	uint8_t fsha[RW_PREWARM_SHA_BYTES] = { 0 };
-	if (vair_len != 0 && !rw_prewarm_blob_put(root, vair, vair_len, vsha)) {
-		return false;
-	}
-	if (fair_len != 0 && !rw_prewarm_blob_put(root, fair, fair_len, fsha)) {
-		return false;
-	}
-
 	uint32_t vname_len = vname != NULL ? (uint32_t)strlen(vname) : 0u;
 	uint32_t fname_len = fname != NULL ? (uint32_t)strlen(fname) : 0u;
 	uint64_t total = (uint64_t)RW_PREWARM_V2_FIXED + vname_len + fname_len + shape_size + 4u;
 	for (unsigned i = 0; i < num_linked; i++) {
-		if (linked[i].num_nodes == 0 || linked[i].num_nodes > RW_PREWARM_MAX_NODES) {
+		if (linked[i].num_nodes == 0 || linked[i].num_nodes > RW_PREWARM_MAX_NODES ||
+		    linked[i].nodes == NULL) {
 			return false;
 		}
 		total += 12u + (linked[i].name != NULL ? strlen(linked[i].name) : 0u);
@@ -794,11 +922,32 @@ rw_prewarm_entry_write(const char *root, const char *prog,
 	if (total > RW_PREWARM_MAX_ENTRY) {
 		return false;
 	}
+	char key_hex[RW_PREWARM_HEX_LEN];
+	char entry_path[PATH_MAX];
+	rw_prewarm_hex_encode(key, key_hex);
+	if (snprintf(entry_path, sizeof(entry_path), "%s/entries/%s/%s", root, prog_safe, key_hex) >=
+	    (int)sizeof(entry_path)) {
+		return false;
+	}
 
 	uint8_t *rec = (uint8_t *)malloc((size_t)total);
 	if (rec == NULL) {
 		return false;
 	}
+	int pub_fd = rw_prewarm_open_state_lock(root, ".publish.lock", true, LOCK_SH);
+	if (pub_fd < 0) {
+		free(rec);
+		return false;
+	}
+
+	bool ok = false;
+	uint8_t vsha[RW_PREWARM_SHA_BYTES] = { 0 };
+	uint8_t fsha[RW_PREWARM_SHA_BYTES] = { 0 };
+	if ((vair_len != 0 && !rw_prewarm_blob_put(root, vair, vair_len, vsha)) ||
+	    (fair_len != 0 && !rw_prewarm_blob_put(root, fair, fair_len, fsha))) {
+		goto out;
+	}
+
 	uint8_t *p = rec;
 	memcpy(p, RW_PREWARM_V2_MAGIC, 8u);
 	rw_prewarm_put_u32(p + 8u, shape_size);
@@ -836,11 +985,9 @@ rw_prewarm_entry_write(const char *root, const char *prog,
 		for (unsigned j = 0; j < linked[i].num_nodes; j++) {
 			const struct rw_prewarm_node_in *nd = &linked[i].nodes[j];
 			uint8_t nsha[RW_PREWARM_SHA_BYTES] = { 0 };
-			if (nd->size != 0 && nd->bitcode != NULL) {
-				if (!rw_prewarm_blob_put(root, nd->bitcode, nd->size, nsha)) {
-					free(rec);
-					return false;
-				}
+			if (nd->size != 0 && nd->bitcode != NULL &&
+			    !rw_prewarm_blob_put(root, nd->bitcode, nd->size, nsha)) {
+				goto out;
 			}
 			uint32_t fn_len = nd->function != NULL ? (uint32_t)strlen(nd->function) : 0u;
 			uint32_t bc_len = (nd->bitcode != NULL && nd->size != 0) ? (uint32_t)nd->size : 0u;
@@ -865,21 +1012,43 @@ rw_prewarm_entry_write(const char *root, const char *prog,
 		}
 	}
 	if ((size_t)(p - rec) != (size_t)total - 4u) {
-		free(rec);
-		return false;
+		goto out;
 	}
 	rw_prewarm_put_u32(p, rw_prewarm_fnv1a(rec, (size_t)total - 4u));
 
-	char key_hex[RW_PREWARM_HEX_LEN];
-	char entry_path[PATH_MAX];
-	rw_prewarm_hex_encode(key, key_hex);
-	if (snprintf(entry_path, sizeof(entry_path), "%s/entries/%s/%s", root, prog_safe, key_hex) >=
-	    (int)sizeof(entry_path)) {
-		free(rec);
-		return false;
-	}
-	bool ok = rw_prewarm_refresh_entry(entry_path, rec, (size_t)total) ||
+	ok = rw_prewarm_refresh_entry(entry_path, rec, (size_t)total) ||
 	    rw_prewarm_atomic_write(entry_path, rec, (size_t)total, false);
+	if (ok && rw_prewarm_pruner_active(root)) {
+		struct rw_prewarm_digest_list bumped = { 0 };
+		ok = rw_prewarm_bump_file(entry_path, rec, (size_t)total);
+		if (ok && vair_len != 0) {
+			ok = rw_prewarm_dlist_add_unique(&bumped, vsha) &&
+			    rw_prewarm_bump_blob(root, vsha, vair, vair_len);
+		}
+		if (ok && fair_len != 0 && !rw_prewarm_dlist_has(&bumped, fsha)) {
+			ok = rw_prewarm_dlist_add_unique(&bumped, fsha) &&
+			    rw_prewarm_bump_blob(root, fsha, fair, fair_len);
+		}
+		for (unsigned i = 0; ok && i < num_linked; i++) {
+			for (unsigned j = 0; ok && j < linked[i].num_nodes; j++) {
+				const struct rw_prewarm_node_in *nd = &linked[i].nodes[j];
+				if (nd->size == 0 || nd->bitcode == NULL) {
+					continue;
+				}
+				uint8_t nsha[RW_PREWARM_SHA_BYTES];
+				rw_prewarm_sha256(nd->bitcode, nd->size, nsha);
+				if (!rw_prewarm_dlist_has(&bumped, nsha)) {
+					ok = rw_prewarm_dlist_add_unique(&bumped, nsha) &&
+					    rw_prewarm_bump_blob(root, nsha, nd->bitcode, nd->size);
+				}
+			}
+		}
+		rw_prewarm_dlist_free(&bumped);
+	}
+
+out:
+	(void)rw_prewarm_flock_retry(pub_fd, LOCK_UN);
+	close(pub_fd);
 	free(rec);
 	return ok;
 }
@@ -894,7 +1063,7 @@ rw_prewarm_touch_entry(const char *root, const char *prog, const uint8_t key[RW_
 	rw_prewarm_hex_encode(key, key_hex);
 	if (snprintf(path, sizeof(path), "%s/entries/%s/%s", root, prog_safe, key_hex) <
 	    (int)sizeof(path)) {
-		(void)utimes(path, NULL);
+		(void)utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW);
 	}
 }
 

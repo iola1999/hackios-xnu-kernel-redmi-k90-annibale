@@ -184,7 +184,8 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struc
 
 	memset(slot, 0, sizeof(*slot));
 	slot->session_id = sid;
-	slot->codec_type = params->codec_type;
+	slot->codec_type = params->codec_type & ~IRIS_CODEC_FLAG_DISPLAY_ORDER;
+	slot->display_order = (enc == NULL) && ((params->codec_type & IRIS_CODEC_FLAG_DISPLAY_ORDER) != 0u);
 	slot->width = params->width;
 	slot->height = params->height;
 	slot->owner_pid = pid;

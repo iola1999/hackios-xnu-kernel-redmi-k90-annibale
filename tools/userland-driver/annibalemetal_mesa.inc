@@ -44,6 +44,7 @@ static struct {
 	struct rwa_buffer *(*buffer_create)(struct rwa_device *, size_t, char *, size_t);
 	void *(*buffer_map)(struct rwa_buffer *);
 	size_t (*buffer_size)(struct rwa_buffer *);
+	uint64_t (*buffer_gpu_address)(struct rwa_buffer *);
 	void (*buffer_destroy)(struct rwa_buffer *);
 	struct rwa_compute *(*compute_create)(struct rwa_device *, const void *, size_t,
 					      const char *, struct rwa_compute_info *, char *,
@@ -175,6 +176,7 @@ mesa_available(void)
 	*(void **)&mesa.buffer_create = dlsym(mesa.handle, "rwa_buffer_create");
 	*(void **)&mesa.buffer_map = dlsym(mesa.handle, "rwa_buffer_map");
 	*(void **)&mesa.buffer_size = dlsym(mesa.handle, "rwa_buffer_size");
+	*(void **)&mesa.buffer_gpu_address = dlsym(mesa.handle, "rwa_buffer_gpu_address");
 	*(void **)&mesa.buffer_destroy = dlsym(mesa.handle, "rwa_buffer_destroy");
 	*(void **)&mesa.compute_create = dlsym(mesa.handle, "rwa_compute_create");
 	*(void **)&mesa.compute_create_deferred = dlsym(mesa.handle, "rwa_compute_create_deferred");
